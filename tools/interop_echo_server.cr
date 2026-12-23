@@ -50,19 +50,14 @@ def main
   ssl_context = OpenSSL::SSL::Context::Server.new
   ssl_context.certificate_chain = cert_file
   ssl_context.private_key = key_file
-  ssl_context.alpn_protocols = ["echo"]
+  ssl_context.alpn_protocol = "echo"
   ssl_context.verify_mode = OpenSSL::SSL::VerifyMode::NONE
 
   server = QUIC::Server.new do |stream, context|
     handle_echo_stream(stream, context.session)
   end
 
-  Signal::INT.trap do
-    server.close
-    exit 0
-  end
-
-  Signal::TERM.trap do
+  Process.on_terminate do
     server.close
     exit 0
   end

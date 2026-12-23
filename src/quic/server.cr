@@ -322,7 +322,7 @@ module QUIC
 
     # Look up session by DCID (destination connection ID)
     private def find_session_by_dcid(parse_result : Int32, version_cid : Ngtcp2::LibNgtcp2::VersionCID) : Session?
-      return nil unless parse_result == 0 && version_cid.dcidlen > 0
+      return unless parse_result == 0 && version_cid.dcidlen > 0
 
       dcid_key = cid_to_key(version_cid.dcid, version_cid.dcidlen)
       found_session = @sessions_by_dcid[dcid_key]?
@@ -342,17 +342,17 @@ module QUIC
       remote_key = remote.to_s
       found_session = @sessions_by_address[remote_key]?
       Log.debug { "Address lookup: #{remote_key} -> #{found_session ? "found" : "not found"}" }
-      return nil unless found_session
+      return unless found_session
 
       # Check if this is a reconnection (different SCID)
       if reconnection?(parse_result, version_cid, found_session)
         Log.debug { "Detected reconnection from #{remote_key}, will create new session" }
-        return nil
+        return
       end
 
       if found_session.closing?
         Log.debug { "Found session via address but it's closing" }
-        return nil
+        return
       end
 
       Log.debug { "Routed to session via address" }

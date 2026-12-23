@@ -78,14 +78,14 @@ module QUIC
     # end
     # ```
     def self.from_bytes(data : Bytes) : SessionTicket?
-      return nil if data.size < 4
+      return if data.size < 4
 
       session_length = IO::ByteFormat::BigEndian.decode(Int32, data[0, 4])
-      return nil if session_length <= 0 || (4 + session_length) > data.size
+      return if session_length <= 0 || (4 + session_length) > data.size
 
       session_bytes = data[4, session_length]
       tls_session = Ngtcp2::SSLSession.from_bytes(session_bytes)
-      return nil unless tls_session
+      return unless tls_session
 
       transport_params_offset = 4 + session_length
       transport_params = data[transport_params_offset..-1].dup

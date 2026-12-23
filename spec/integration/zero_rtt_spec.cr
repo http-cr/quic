@@ -69,8 +69,6 @@ describe "QUIC 0-RTT Integration" do
     spawn { server.listen }
     sleep 100.milliseconds
 
-    ticket : QUIC::SessionTicket? = nil
-
     begin
       # First connection: get session ticket
       client1 = QUIC::Client.connect("127.0.0.1", test_port) do |config|

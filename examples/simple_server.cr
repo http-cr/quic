@@ -74,7 +74,7 @@ ensure
   stream.close
 end
 
-Signal::INT.trap do
+Process.on_terminate do
   puts "\nShutting down server..."
   exit 0
 end

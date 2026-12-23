@@ -232,7 +232,7 @@ module QUIC
 
     private def setup_crypto_context(mode : Symbol, hostname : String? = nil) : Ngtcp2::CryptoContext?
       ssl_ctx = @ssl_context
-      return nil unless ssl_ctx
+      return unless ssl_ctx
 
       case mode
       when :client

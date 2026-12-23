@@ -299,58 +299,53 @@ module QUIC
     # ```
     def start_backend(ssl_context : OpenSSL::SSL::Context? = @ssl_context, auto_start_transport : Bool = true, timeout : Time::Span = 30.seconds)
       return if @started
+      return unless ssl_context
 
-      # Start backend only if we have SSL context (required for ngtcp2)
-      if ssl_context
-        # Create connection factory and connection
-        @connection_factory = ConnectionFactory.new(@settings, @transport_params, ssl_context)
+      # Create connection factory and connection
+      factory = ConnectionFactory.new(@settings, @transport_params, ssl_context)
+      @connection_factory = factory
 
-        # Create callbacks with proc/block-based API
-        # Connection will box these callbacks in its user_data - no need to store separately
-        callbacks = create_callbacks
-        local_addr = @endpoint.bound_address
+      # Create callbacks with proc/block-based API
+      # Connection will box these callbacks in its user_data - no need to store separately
+      callbacks = create_callbacks
+      local_addr = @endpoint.bound_address
 
-        factory = @connection_factory
-        raise "Connection factory not initialized" unless factory
+      result = create_ngtcp2_connection(factory, local_addr, callbacks)
+      @connection_result = result
 
-        @connection_result = create_ngtcp2_connection(factory, local_addr, callbacks)
+      # If we have a session ticket and 0-RTT is enabled, attempt 0-RTT resumption
+      if @role == Role::Client && @config.zero_rtt_enabled? && (ticket = @resume_ticket)
+        setup_0rtt_resumption(ticket)
+      end
 
-        # If we have a session ticket and 0-RTT is enabled, attempt 0-RTT resumption
-        if @role == Role::Client && @config.zero_rtt_enabled? && (ticket = @resume_ticket)
-          setup_0rtt_resumption(ticket)
+      @connection = result.connection
+
+      # Only generate and queue initial packets for client
+      # Server generates response packets after receiving client initial
+      if @role == Role::Client
+        initial_datagrams = initial_datagrams_internal
+        Log.debug &.emit("Backend generated initial datagrams", datagram_count: initial_datagrams.size)
+        initial_datagrams.each do |datagram|
+          Log.trace &.emit("Queuing datagram", size: datagram.size)
+          queue_datagram(datagram)
         end
+      else
+        Log.debug &.emit("Server connection created, waiting for client initial")
+      end
 
-        result = @connection_result
-        raise "Connection result not initialized" unless result
-        @connection = result.connection
+      @started = true
 
-        # Only generate and queue initial packets for client
-        # Server generates response packets after receiving client initial
-        if @role == Role::Client
-          initial_datagrams = initial_datagrams_internal
-          Log.debug &.emit("Backend generated initial datagrams", datagram_count: initial_datagrams.size)
-          initial_datagrams.each do |datagram|
-            Log.trace &.emit("Queuing datagram", size: datagram.size)
-            queue_datagram(datagram)
-          end
-        else
-          Log.debug &.emit("Server connection created, waiting for client initial")
-        end
+      # Spawn transport loop fiber and block until handshake if auto_start enabled
+      if auto_start_transport
+        @transport_fiber = spawn { run_transport_loop }
 
-        @started = true
-
-        # Spawn transport loop fiber and block until handshake if TLS and auto_start enabled
-        if ssl_context && auto_start_transport
-          @transport_fiber = spawn { run_transport_loop }
-
-          # Block until handshake completes or timeout
-          select
-          when @handshake_channel.receive
-            # Handshake complete, ready to use
-          when timeout(timeout)
-            @closing = true
-            raise HandshakeTimeout.new("Handshake did not complete within #{timeout}")
-          end
+        # Block until handshake completes or timeout
+        select
+        when @handshake_channel.receive
+          # Handshake complete, ready to use
+        when timeout(timeout)
+          @closing = true
+          raise HandshakeTimeout.new("Handshake did not complete within #{timeout}")
         end
       end
     end
