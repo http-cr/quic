@@ -1,0 +1,16 @@
+name: quic
+version: 1.0.0
+description: |
+  High-level QUIC transport protocol implementation for Crystal built on ngtcp2.
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+crystal: '>= 1.17.1'
+
+license: MIT
+
+dependencies:
+  ngtcp2:
+    github: http-cr/ngtcp2
+    version: ~> 1.0.0

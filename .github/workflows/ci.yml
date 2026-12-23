@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+# Cancel in-progress runs when a new commit is pushed
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configure Git for private dependencies
+      env:
+        GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+      run: |
+        if [ -n "$GH_TOKEN" ]; then
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+        fi
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Install dependencies
+      run: shards install
+
+    - name: Run specs
+      run: crystal spec -v --warnings=all
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Check formatting
+      run: crystal tool format --check
+
+    - name: Run Ameba
+      uses: docker://ghcr.io/crystal-ameba/ameba
+
+  interop:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configure Git for private dependencies
+      env:
+        GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+      run: |
+        if [ -n "$GH_TOKEN" ]; then
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+        fi
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Install Crystal dependencies
+      run: shards install
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install aioquic
+      run: pip install aioquic
+
+    - name: Build interop echo server
+      run: crystal build tools/interop_echo_server.cr -o interop_echo_server --warnings=all
+
+    - name: Run aioquic interop test
+      run: |
+        openssl req -x509 -newkey rsa:2048 -nodes \
+          -keyout /tmp/interop.key \
+          -out /tmp/interop.crt \
+          -days 1 \
+          -subj "/CN=localhost"
+
+        ./interop_echo_server 14433 /tmp/interop.crt /tmp/interop.key 127.0.0.1 &
+        SERVER_PID=$!
+        trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+
+        sleep 1
+        python3 tools/interop_aioquic_test.py --host 127.0.0.1 --port 14433
