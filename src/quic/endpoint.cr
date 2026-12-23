@@ -31,6 +31,7 @@ module QUIC
   # Endpoints are typically managed by `Client` and `Server` rather than
   # created directly.
   class Endpoint
+    # :nodoc:
     # Logger for endpoint socket operations.
     Log = ::Log.for(self)
 
@@ -244,6 +245,7 @@ module QUIC
       nil
     end
 
+    # :nodoc:
     # Builds a path storage structure for ngtcp2.
     #
     # Used internally to create path information for QUIC connections.

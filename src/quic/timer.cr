@@ -1,4 +1,5 @@
 module QUIC
+  # :nodoc:
   # Manages QUIC connection timeout deadlines.
   #
   # `Timer` tracks timeout deadlines for QUIC connections, handling connection

@@ -20,6 +20,7 @@ module QUIC
   # client.close
   # ```
   class Client
+    # :nodoc:
     # Logger for client connection and reconnection events.
     Log = ::Log.for(self)
 

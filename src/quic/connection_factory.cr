@@ -1,6 +1,7 @@
 require "openssl"
 
 module QUIC
+  # :nodoc:
   # Factory for creating ngtcp2 client and server connections.
   #
   # `ConnectionFactory` encapsulates the complexity of creating QUIC connections,
@@ -42,6 +43,7 @@ module QUIC
   # Typically used internally by `Session`. Advanced users can use it directly
   # for custom connection management.
   class ConnectionFactory
+    # :nodoc:
     # Result of connection creation containing all required resources.
     #
     # Bundles together the ngtcp2 connection, path storage, and crypto context.

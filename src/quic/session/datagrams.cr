@@ -51,6 +51,7 @@ module QUIC
       params.value.max_datagram_frame_size
     end
 
+    # :nodoc:
     # Invoked by ngtcp2 when a QUIC `DATAGRAM` frame is received from the peer.
     #
     # Dispatches *data* to the `#on_datagram` callback if configured.
@@ -64,6 +65,7 @@ module QUIC
       @on_datagram.try(&.call(data))
     end
 
+    # :nodoc:
     # Invoked by ngtcp2 when a previously sent datagram *dgram_id* is acknowledged.
     #
     # Subclasses can override this hook to track datagram delivery.
@@ -80,6 +82,7 @@ module QUIC
       # User applications can override this to track datagram delivery
     end
 
+    # :nodoc:
     # Invoked by ngtcp2 when a previously sent datagram *dgram_id* is declared lost.
     #
     # Subclasses can override this hook to handle datagram loss.

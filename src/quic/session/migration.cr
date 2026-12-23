@@ -1,5 +1,6 @@
 module QUIC
   class Session
+    # :nodoc:
     # Extracts the session ticket for future 0-RTT resumption, or `nil` if unavailable.
     #
     # Call this after `#wait_for_handshake` and store the ticket in memory or
@@ -41,6 +42,7 @@ module QUIC
       @early_data_attempted && !@handshake_completed
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when the server rejects 0-RTT early data.
     #
     # Marks early data as rejected; ngtcp2 automatically retransmits any
@@ -129,6 +131,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when path validation begins for a new network path.
     #
     # Subclasses can override this hook to observe path validation attempts.
@@ -147,6 +150,7 @@ module QUIC
       # This is called when the connection begins validating a new network path
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when path validation finishes.
     #
     # When *result* is `0` (success), invokes `#on_path_change` with the old and
@@ -173,6 +177,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 to generate a new Connection ID of length *cidlen*.
     #
     # Populates *cid* with cryptographically random bytes and notifies
@@ -200,6 +205,7 @@ module QUIC
       @on_new_connection_id.try(&.call(cid_bytes))
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when a local Connection ID *cid* is retired.
     #
     # Notifies `#on_remove_connection_id` so `Server` can remove the CID from

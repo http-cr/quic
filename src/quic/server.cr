@@ -25,6 +25,7 @@ module QUIC
   # server.listen
   # ```
   class Server
+    # :nodoc:
     # Logger for server binding, routing, and session events.
     Log = ::Log.for(self)
 

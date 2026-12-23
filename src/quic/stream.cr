@@ -182,6 +182,7 @@ module QUIC
       @fin_sent = true
     end
 
+    # :nodoc:
     # Returns `true` if there is buffered data or a FIN flag pending transmission.
     #
     # Used internally by `Session` to find streams that need packet generation.
@@ -195,6 +196,7 @@ module QUIC
       (@send_offset < buffered_size) || @fin_sent
     end
 
+    # :nodoc:
     # Retrieves pending data to be handed to ngtcp2 for transmission.
     #
     # Used internally by `Session` to construct `STREAM` frames.
@@ -233,6 +235,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Commits sent data, advancing the send offset.
     #
     # Called internally after ngtcp2 accepts stream data for transmission.
@@ -255,6 +258,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Appends received data from the remote peer into the stream's read buffer.
     #
     # Called internally when `Session` receives a `STREAM` frame for this stream.

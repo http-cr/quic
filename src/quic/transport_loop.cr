@@ -1,4 +1,5 @@
 module QUIC
+  # :nodoc:
   # Event loop that processes QUIC transport layer operations.
   #
   # `TransportLoop` coordinates the flow of data between an `Endpoint` (UDP socket)
@@ -39,6 +40,7 @@ module QUIC
   # end
   # ```
   class TransportLoop
+    # :nodoc:
     # Logger for transport loop packet processing.
     Log = ::Log.for(self)
 

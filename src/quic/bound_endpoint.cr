@@ -1,6 +1,7 @@
 require "openssl"
 
 module QUIC
+  # :nodoc:
   # Pairs a bound UDP `Endpoint` with its server TLS configuration.
   #
   # Each `BoundEndpoint` associates an `Endpoint` (UDP socket wrapper) with an

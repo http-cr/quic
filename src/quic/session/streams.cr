@@ -82,6 +82,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when stream data arrives from the remote peer.
     #
     # Lazily creates a `Stream` for remote-initiated streams, dispatches it to
@@ -117,6 +118,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Callback invoked when a stream *stream_id* is opened.
     #
     # ```
@@ -126,6 +128,7 @@ module QUIC
       Log.debug { "Stream #{stream_id} opened" }
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when a stream *stream_id* is closed.
     #
     # Removes the stream from `#streams` and marks its read side finished.
@@ -140,6 +143,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when the peer resets *stream_id* with *app_error_code*.
     #
     # Marks the stream's read side finished so readers observe EOF.
@@ -154,6 +158,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when sent stream data is acknowledged by the peer.
     #
     # - *stream_id*: Stream identifier
@@ -169,6 +174,7 @@ module QUIC
       # In a more sophisticated implementation, this would free buffers
     end
 
+    # :nodoc:
     # Extends the receive flow-control window for *stream_id* by *datalen* bytes.
     #
     # ```
@@ -178,6 +184,7 @@ module QUIC
       extend_stream_offset_internal(stream_id, datalen)
     end
 
+    # :nodoc:
     # Returns all active streams that currently have buffered outbound data or FIN pending.
     #
     # ```
@@ -188,6 +195,7 @@ module QUIC
       @streams.each_value.select(&.has_pending_data?).to_a
     end
 
+    # :nodoc:
     # Generates and queues QUIC packets for all streams with pending outbound data.
     #
     # Called automatically by `Stream#flush` and `TransportLoop#tick`.

@@ -1,5 +1,6 @@
 module QUIC
   class Session
+    # :nodoc:
     # Queues an encoded QUIC datagram *payload* for outbound transmission.
     #
     # Outgoing datagrams are drained and sent over the UDP socket by
@@ -12,6 +13,7 @@ module QUIC
       @pending_datagrams << payload.dup
     end
 
+    # :nodoc:
     # Dequeues and returns all pending outbound datagrams, clearing the queue.
     #
     # Used by `TransportLoop` and `Server` to flush queued QUIC packets to UDP.
@@ -41,6 +43,7 @@ module QUIC
       handle_datagram_internal(payload, remote)
     end
 
+    # :nodoc:
     # Schedules a connection timeout at *deadline* (nanoseconds from `QUIC.now_ns`).
     #
     # ```
@@ -50,6 +53,7 @@ module QUIC
       @timer.set(deadline)
     end
 
+    # :nodoc:
     # Clears any currently scheduled connection timeout.
     #
     # ```
@@ -70,6 +74,7 @@ module QUIC
       @timer.deadline?
     end
 
+    # :nodoc:
     # Processes connection timeouts if the scheduled deadline has expired by *now*.
     #
     # Triggers retransmissions or idle closure via ngtcp2 as needed.
@@ -98,6 +103,7 @@ module QUIC
       @handshake_channel.receive
     end
 
+    # :nodoc:
     # Callback invoked by ngtcp2 when the QUIC/TLS handshake completes.
     #
     # Updates 0-RTT acceptance state, extracts a `SessionTicket` for client

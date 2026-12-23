@@ -55,6 +55,7 @@ module QUIC
   #
   # See `Client` and `Server` for higher-level interfaces.
   class Session
+    # :nodoc:
     # Logger for session lifecycle, handshake, and transport events.
     Log = ::Log.for(self)
 
@@ -110,6 +111,7 @@ module QUIC
     # ```
     getter role : Role
 
+    # :nodoc:
     # The timer managing connection timeouts and retransmissions.
     #
     # ```
@@ -204,6 +206,7 @@ module QUIC
     # ```
     alias Clock = Proc(UInt64)
 
+    # :nodoc:
     # Default transmit packet buffer size in bytes (1452 bytes).
     DEFAULT_PACKET_BUFFER = 1_452
 
@@ -288,6 +291,7 @@ module QUIC
       end
     end
 
+    # :nodoc:
     # Initializes the underlying ngtcp2 connection and optionally blocks for the handshake.
     #
     # Called automatically from `#initialize` unless `defer_start: true` was passed.
