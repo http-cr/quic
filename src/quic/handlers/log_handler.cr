@@ -1,10 +1,9 @@
 module QUIC
-  # LogHandler logs stream events and passes to next handler
+  # Middleware handler that logs stream open events and unhandled exceptions.
   #
-  # This handler logs when streams are opened and any errors that occur,
-  # then passes control to the next handler in the chain.
+  # Logs when each stream is opened and any exception raised by downstream
+  # handlers, then re-raises the exception after logging.
   #
-  # Example:
   # ```
   # server = QUIC::Server.new([
   #   QUIC::LogHandler.new,
@@ -13,6 +12,7 @@ module QUIC
   # ```
   #
   # You can also provide a custom logger:
+  #
   # ```
   # custom_log = Log.for("my_app")
   # server = QUIC::Server.new([
@@ -23,9 +23,20 @@ module QUIC
   class LogHandler
     include Handler
 
+    # Creates a new `LogHandler` using *log* (defaults to `Log.for(self)`).
+    #
+    # ```
+    # handler = QUIC::LogHandler.new(Log.for("quic.app"))
+    # ```
     def initialize(@log : Log = Log.for(self))
     end
 
+    # Logs stream opening, delegates to `#call_next`, and logs any raised exception.
+    #
+    # ```
+    # handler = QUIC::LogHandler.new
+    # handler.call(QUIC::Context.new(stream, session))
+    # ```
     def call(context : Context) : Nil
       @log.info { "Stream #{context.stream.id} opened from #{context.session.remote_address}" }
       call_next(context)

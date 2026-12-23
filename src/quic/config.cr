@@ -22,9 +22,9 @@ module QUIC
   # ## Usage
   #
   # ```
-  # # Custom configuration with larger flow control windows
+  # # Custom configuration with larger idle timeout and datagrams enabled
   # config = QUIC::Config.new(
-  #   role: :client,
+  #   role: QUIC::Session::Role::Client,
   #   max_idle_timeout: 60.seconds,
   #   datagram_enabled: true,
   #   max_datagram_frame_size: 1400_u64
@@ -40,74 +40,151 @@ module QUIC
     # Default idle timeout before connection is closed (30 seconds).
     DEFAULT_IDLE_TIMEOUT = 30.seconds
 
-    # The role of the session (`:client` or `:server`).
+    # The role of the session (`Session::Role::Client` or `Session::Role::Server`).
+    #
+    # ```
+    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
+    # config.role.server? # => true
+    # ```
     getter role : Session::Role
 
-    # Maximum time the connection can be idle before being closed.
-    # Default: 30 seconds
+    # Maximum time the connection can be idle before being closed (default: `30.seconds`).
+    #
+    # ```
+    # config = QUIC::Config.new(max_idle_timeout: 60.seconds)
+    # config.max_idle_timeout # => 00:01:00
+    # ```
     getter max_idle_timeout : Time::Span
 
-    # Whether QUIC datagrams are enabled (unreliable message delivery).
-    # Default: false
+    # Returns `true` if QUIC datagrams (RFC 9221) are enabled (default: `false`).
+    #
+    # ```
+    # config = QUIC::Config.new(datagram_enabled: true)
+    # config.datagram_enabled? # => true
+    # ```
     getter? datagram_enabled : Bool
 
     # Maximum size of QUIC datagram frames in bytes.
-    # Default: 0 (disabled) or 1200 if datagrams are enabled
+    #
+    # Defaults to `0` when datagrams are disabled, or `1200` when `datagram_enabled` is `true`.
+    #
+    # ```
+    # config = QUIC::Config.new(datagram_enabled: true, max_datagram_frame_size: 1400_u64)
+    # config.max_datagram_frame_size # => 1400_u64
+    # ```
     getter max_datagram_frame_size : UInt64
 
-    # Server's original destination Connection ID from client Initial packet.
+    # Server's original destination Connection ID from the client's Initial packet.
+    #
     # Used in transport parameters for server sessions.
+    #
+    # ```
+    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
+    # config.original_dcid = dcid_bytes
+    # ```
     property original_dcid : Bytes?
 
-    # Server's destination Connection ID used in `conn_server_new`.
+    # Server's destination Connection ID used when creating a server connection.
+    #
+    # ```
+    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
+    # config.server_dcid = client_scid_bytes
+    # ```
     property server_dcid : Bytes?
 
-    # Server's source Connection ID used in `conn_server_new`.
+    # Server's source Connection ID used when creating a server connection.
+    #
+    # ```
+    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
+    # config.server_scid = server_scid_bytes
+    # ```
     property server_scid : Bytes?
 
-    # QUIC version chosen by the client (for server sessions).
+    # QUIC version chosen by the client (used for server sessions).
+    #
+    # ```
+    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
+    # config.client_chosen_version = QUIC::PROTO_VER_V1
+    # ```
     property client_chosen_version : UInt32?
 
-    # Custom PMTU (Path MTU) discovery probe sizes.
-    # If not set, ngtcp2 uses default probe sizes.
+    # Custom PMTU (Path MTU) discovery probe sizes in bytes.
+    #
+    # If `nil`, ngtcp2 uses its default probe sizes.
+    #
+    # ```
+    # config = QUIC::Config.new
+    # config.pmtud_probes = [1280_u16, 1400_u16]
+    # ```
     property pmtud_probes : Array(UInt16)?
 
-    # Disable PMTU discovery entirely.
-    # Default: false (PMTUD enabled)
+    # Disables PMTU discovery when `true` (default: `false`, PMTUD enabled).
+    #
+    # ```
+    # config = QUIC::Config.new(no_pmtud: true)
+    # config.no_pmtud? # => true
+    # ```
     property? no_pmtud : Bool
 
-    # Burst size for the glitch rate limiter (V3 feature).
-    # Limits rapid state changes to mitigate certain attacks.
+    # Burst size for the ngtcp2 glitch rate limiter.
+    #
+    # Limits rapid state changes to mitigate certain denial-of-service patterns.
+    #
+    # ```
+    # config = QUIC::Config.new
+    # config.glitch_ratelim_burst = 1000_u64
+    # ```
     property glitch_ratelim_burst : UInt64?
 
-    # Rate for the glitch rate limiter (V3 feature).
+    # Rate for the ngtcp2 glitch rate limiter.
+    #
+    # ```
+    # config = QUIC::Config.new
+    # config.glitch_ratelim_rate = 100_u64
+    # ```
     property glitch_ratelim_rate : UInt64?
 
-    # Enable 0-RTT resumption for faster reconnection.
-    # Default: true
+    # Enables or disables 0-RTT resumption for faster reconnection (default: `true`).
+    #
+    # ```
+    # config = QUIC::Config.new(zero_rtt_enabled: false)
+    # config.zero_rtt_enabled? # => false
+    # ```
     property? zero_rtt_enabled : Bool
 
-    # Enable connection migration (seamless network path changes).
-    # Default: true
+    # Enables or disables connection migration across network paths (default: `true`).
+    #
+    # ```
+    # config = QUIC::Config.new(migration_enabled: false)
+    # config.migration_enabled? # => false
+    # ```
     property? migration_enabled : Bool
 
     # Creates a new QUIC configuration.
     #
-    # - *role*: Session role (`:client` or `:server`), default: `:client`
-    # - *max_idle_timeout*: Idle timeout, default: 30 seconds
-    # - *datagram_enabled*: Enable QUIC datagrams, default: false
-    # - *max_datagram_frame_size*: Max datagram size in bytes, default: 1200 if enabled, 0 otherwise
+    # - *role*: Session role (`Session::Role::Client` or `Session::Role::Server`), default: `Session::Role::Client`
+    # - *max_idle_timeout*: Idle timeout, default: `30.seconds`
+    # - *datagram_enabled*: Enable QUIC datagrams, default: `false`
+    # - *max_datagram_frame_size*: Max datagram size in bytes, default: `1200` if enabled, `0` otherwise
     # - *original_dcid*: Server's original DCID (server only)
     # - *server_dcid*: Server's DCID (server only)
     # - *server_scid*: Server's SCID (server only)
     # - *pmtud_probes*: Custom PMTU probe sizes
-    # - *no_pmtud*: Disable PMTUD, default: false
+    # - *no_pmtud*: Disable PMTUD, default: `false`
     # - *glitch_ratelim_burst*: Glitch rate limiter burst size
     # - *glitch_ratelim_rate*: Glitch rate limiter rate
-    # - *zero_rtt_enabled*: Enable 0-RTT resumption, default: true
-    # - *migration_enabled*: Enable connection migration, default: true
+    # - *zero_rtt_enabled*: Enable 0-RTT resumption, default: `true`
+    # - *migration_enabled*: Enable connection migration, default: `true`
     #
-    # Raises `ArgumentError` if `datagram_enabled` is true but `max_datagram_frame_size` is 0.
+    # Raises `ArgumentError` if *datagram_enabled* is `true` and *max_datagram_frame_size* is `0`.
+    #
+    # ```
+    # config = QUIC::Config.new(
+    #   role: QUIC::Session::Role::Client,
+    #   max_idle_timeout: 45.seconds,
+    #   datagram_enabled: true
+    # )
+    # ```
     def initialize(*, role : Session::Role = Session::Role::Client,
                    max_idle_timeout : Time::Span = DEFAULT_IDLE_TIMEOUT,
                    datagram_enabled : Bool = false,
@@ -142,7 +219,7 @@ module QUIC
 
     # Applies this configuration to ngtcp2 settings and transport parameters.
     #
-    # **IMPORTANT**: This method mutates the provided `settings` and `transport_params`
+    # **IMPORTANT**: This method mutates the provided *settings* and *transport_params*
     # objects in-place. It sets flow control limits, timeout values, and protocol features.
     #
     # ## Flow Control Values Set
@@ -158,6 +235,13 @@ module QUIC
     # - *transport_params*: ngtcp2 transport parameters object to configure
     #
     # Used internally by `Session` during connection initialization.
+    #
+    # ```
+    # settings = Ngtcp2::Settings.new
+    # transport_params = Ngtcp2::TransportParams.new
+    # config = QUIC::Config.new(max_idle_timeout: 60.seconds)
+    # config.apply!(settings: settings, transport_params: transport_params)
+    # ```
     def apply!(*, settings : Ngtcp2::Settings, transport_params : Ngtcp2::TransportParams)
       transport_params
         .max_idle_timeout(max_idle_timeout)

@@ -31,30 +31,60 @@ module QUIC
   # Endpoints are typically managed by `Client` and `Server` rather than
   # created directly.
   class Endpoint
+    # Logger for endpoint socket operations.
     Log = ::Log.for(self)
 
     # Represents a received UDP datagram.
     #
     # Contains the payload data and the source address from which it was received.
+    #
+    # ```
+    # if datagram = endpoint.receive_datagram
+    #   puts "Received #{datagram.payload.size} bytes from #{datagram.remote}"
+    # end
+    # ```
     struct Datagram
       # The payload data received.
+      #
+      # ```
+      # bytes = datagram.payload
+      # ```
       getter payload : Bytes
 
       # The source address that sent this datagram.
+      #
+      # ```
+      # sender = datagram.remote
+      # ```
       getter remote : Socket::IPAddress
 
       # Creates a new datagram.
       #
       # - *payload*: The received data
       # - *remote*: The source IP address and port
+      #
+      # ```
+      # addr = Socket::IPAddress.new("127.0.0.1", 4433)
+      # datagram = QUIC::Endpoint::Datagram.new("hello".to_slice, addr)
+      # ```
       def initialize(@payload : Bytes, @remote : Socket::IPAddress)
       end
     end
 
-    # The host address to bind to (e.g., "0.0.0.0", "::1").
+    # The host address to bind to (e.g., `"0.0.0.0"`, `"::1"`).
+    #
+    # ```
+    # endpoint = QUIC::Endpoint.new(host: "127.0.0.1", port: 4433)
+    # endpoint.host # => "127.0.0.1"
+    # ```
     getter host : String
 
-    # The port number to bind to.
+    # The port number to bind to (`0` requests an ephemeral port).
+    #
+    # ```
+    # endpoint = QUIC::Endpoint.new(host: "127.0.0.1", port: 4433)
+    # endpoint.port # => 4433
+    # ```
     getter port : Int32
 
     @socket : UDPSocket?
@@ -62,12 +92,17 @@ module QUIC
 
     # Creates a new endpoint.
     #
-    # The endpoint is not started automatically - call `#start` to bind and
+    # The endpoint is not started automatically — call `#start` to bind and
     # activate the UDP socket.
     #
     # - *host*: The host address to bind to
-    # - *port*: The port number to bind to
+    # - *port*: The port number to bind to (`0` for an ephemeral port)
     # - *socket*: Optional pre-configured UDP socket (for advanced use cases)
+    #
+    # ```
+    # endpoint = QUIC::Endpoint.new(host: "0.0.0.0", port: 0)
+    # endpoint.start
+    # ```
     def initialize(*, @host : String, @port : Int32, socket : UDPSocket? = nil)
       @socket = socket
     end
@@ -81,7 +116,12 @@ module QUIC
     #
     # Returns `self` for method chaining.
     #
-    # This method is idempotent - calling it multiple times has no additional effect.
+    # This method is idempotent — calling it multiple times has no additional effect.
+    #
+    # ```
+    # endpoint = QUIC::Endpoint.new(host: "127.0.0.1", port: 0).start
+    # puts endpoint.bound_address
+    # ```
     def start
       return self if started?
 
@@ -98,6 +138,11 @@ module QUIC
     # Closes the endpoint and releases the UDP socket.
     #
     # After closing, the endpoint can be restarted by calling `#start` again.
+    #
+    # ```
+    # endpoint.close
+    # endpoint.started? # => false
+    # ```
     def close
       if socket = @socket
         socket.close
@@ -105,16 +150,28 @@ module QUIC
       @socket = nil
     end
 
-    # Returns true if the endpoint has been started.
+    # Returns `true` if the endpoint has been started.
+    #
+    # ```
+    # endpoint = QUIC::Endpoint.new(host: "127.0.0.1", port: 0)
+    # endpoint.started? # => false
+    # endpoint.start
+    # endpoint.started? # => true
+    # ```
     def started?
       !@socket.nil?
     end
 
     # Returns the actual bound address of this endpoint.
     #
-    # Useful when binding to port 0 to discover the assigned port.
+    # Useful when binding to port `0` to discover the assigned ephemeral port.
     #
     # Raises an error if the endpoint has not been started.
+    #
+    # ```
+    # endpoint = QUIC::Endpoint.new(host: "127.0.0.1", port: 0).start
+    # puts "Assigned port: #{endpoint.bound_address.port}"
+    # ```
     def bound_address : Socket::IPAddress
       ensure_started!
       if socket = @socket
@@ -132,6 +189,11 @@ module QUIC
     # Returns the number of bytes sent.
     #
     # Raises an error if the endpoint has not been started.
+    #
+    # ```
+    # remote = Socket::IPAddress.new("127.0.0.1", 4433)
+    # endpoint.send_datagram("ping".to_slice, remote)
+    # ```
     def send_datagram(payload : Bytes, remote : Socket::IPAddress)
       ensure_started!
       if socket = @socket
@@ -145,12 +207,18 @@ module QUIC
 
     # Receives a datagram from the socket (non-blocking).
     #
-    # - *max_size*: Maximum datagram size to receive (default: 65535 bytes)
+    # - *max_size*: Maximum datagram size to receive (default: `65535` bytes)
     #
     # Returns a `Datagram` containing the payload and source address,
-    # or `nil` if no data is available (non-blocking).
+    # or `nil` if no data is available within the read timeout.
     #
     # Raises an error if the endpoint has not been started.
+    #
+    # ```
+    # if datagram = endpoint.receive_datagram
+    #   puts "From #{datagram.remote}: #{datagram.payload.size} bytes"
+    # end
+    # ```
     def receive_datagram(max_size : Int32 = 65_535) : Datagram?
       ensure_started!
       if socket = @socket
@@ -182,7 +250,12 @@ module QUIC
     #
     # - *remote*: The remote address for the path
     #
-    # Returns a `Ngtcp2::PathStorage` containing local and remote addresses.
+    # Returns an `Ngtcp2::PathStorage` containing local and remote addresses.
+    #
+    # ```
+    # remote = Socket::IPAddress.new("127.0.0.1", 4433)
+    # path_storage = endpoint.build_path(remote)
+    # ```
     def build_path(remote : Socket::IPAddress) : Ngtcp2::PathStorage
       ensure_started!
 

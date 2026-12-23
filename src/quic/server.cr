@@ -25,6 +25,7 @@ module QUIC
   # server.listen
   # ```
   class Server
+    # Logger for server binding, routing, and session events.
     Log = ::Log.for(self)
 
     @endpoints : Array(BoundEndpoint)
@@ -34,7 +35,19 @@ module QUIC
     @closed : Bool
     @listening : Bool
 
+    # Returns `true` if the server has been closed via `#close`.
+    #
+    # ```
+    # server.close
+    # server.closed? # => true
+    # ```
     getter? closed : Bool
+
+    # Returns `true` if the server is currently listening for incoming packets.
+    #
+    # ```
+    # puts "Server is running" if server.listening?
+    # ```
     getter? listening : Bool
 
     # Create a new QUIC server with a stream handler block
@@ -163,7 +176,7 @@ module QUIC
     # Raises if server is already listening, closed, or has no endpoints.
     #
     # ```
-    # server.bind("127.0.0.1", 4433, cert: "cert.pem", key: "key.pem")
+    # server.bind("127.0.0.1", 4433, ssl_ctx)
     # server.listen # Blocks here
     # ```
     def listen : Nil

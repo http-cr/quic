@@ -1,29 +1,33 @@
 module QUIC
-  # High-level QUIC client with automatic reconnection and 0-RTT support
+  # High-level QUIC client with automatic reconnection and 0-RTT support.
   #
-  # Client provides a simple API for creating QUIC connections with automatic
+  # `Client` provides a simple API for creating QUIC connections with automatic
   # TLS configuration, handshake completion, and transparent reconnection with 0-RTT.
   #
-  # Example:
   # ```
-  # client = QUIC::Client.connect(
-  #   host: "example.com",
-  #   port: 4433,
-  #   verify_mode: OpenSSL::SSL::VerifyMode::NONE
-  # )
+  # client = QUIC::Client.connect("example.com", 4433) do |c|
+  #   c.verify_mode = OpenSSL::SSL::VerifyMode::NONE # Development only
+  # end
   #
   # # Create streams and communicate
-  # # If connection drops, the client will automatically reconnect with 0-RTT
+  # # If the connection drops, the client automatically reconnects with 0-RTT
   # stream = client.new_stream
   # stream.puts "Hello, server!"
+  # stream.flush
   # response = stream.gets
   # puts "Server said: #{response}"
   #
   # client.close
   # ```
   class Client
+    # Logger for client connection and reconnection events.
     Log = ::Log.for(self)
 
+    # The underlying UDP `Endpoint` used by this client.
+    #
+    # ```
+    # local_addr = client.endpoint.bound_address
+    # ```
     getter endpoint : Endpoint
 
     # Internal state for connection management
@@ -38,9 +42,27 @@ module QUIC
     @reconnecting : Bool = false
     @reconnect_channel : Channel(Nil)?
 
-    # Callbacks for power users
-    property on_reconnect : Proc(Bool, Nil)?                 # Called with: used_0rtt
-    property on_path_change : Proc(PathInfo, PathInfo, Nil)? # Called with: old_path, new_path
+    # Callback invoked after an automatic reconnection completes.
+    #
+    # Receives a `Bool` indicating whether 0-RTT early data was accepted.
+    #
+    # ```
+    # client.on_reconnect = ->(used_0rtt : Bool) do
+    #   puts "Reconnected (0-RTT: #{used_0rtt})"
+    # end
+    # ```
+    property on_reconnect : Proc(Bool, Nil)?
+
+    # Callback invoked when the connection migrates to a new network path.
+    #
+    # Receives the previous `PathInfo` and the new `PathInfo`.
+    #
+    # ```
+    # client.on_path_change = ->(old_path : QUIC::PathInfo, new_path : QUIC::PathInfo) do
+    #   puts "Migrated from #{old_path} to #{new_path}"
+    # end
+    # ```
+    property on_path_change : Proc(PathInfo, PathInfo, Nil)?
 
     # Private constructor - use Client.connect instead
     private def initialize(
@@ -54,25 +76,20 @@ module QUIC
       @on_path_change = @client_config.on_path_change
     end
 
-    # Connect to a QUIC server
+    # Connects to a QUIC server using a configuration block.
     #
-    # Simple usage (no block):
-    # ```
-    # client = QUIC::Client.connect("example.com", 443)
-    # ```
+    # Yields a `ClientConfig` to customize ALPN protocols, TLS verification,
+    # handshake timeout, 0-RTT session tickets, and migration callbacks.
+    # Blocks until the QUIC handshake completes (unless 0-RTT is enabled).
     #
-    # Advanced usage with configuration block:
     # ```
     # client = QUIC::Client.connect("example.com", 443) do |c|
     #   c.zero_rtt = true
     #   c.session_ticket = saved_ticket
     #   c.alpn = ["h3"]
-    #   c.on_path_change { |old, new| puts "Migrated" }
+    #   c.on_path_change { |old, new| puts "Migrated from #{old} to #{new}" }
     # end
     # ```
-    #
-    # This method blocks until the QUIC handshake completes (unless 0-RTT is enabled).
-    # With 0-RTT, you can send early data before handshake completes.
     def self.connect(
       host : String,
       port : Int32,
@@ -83,7 +100,13 @@ module QUIC
       connect_with_config(host, port, config)
     end
 
-    # Connect without configuration block (uses defaults)
+    # Connects to a QUIC server with default `ClientConfig` settings.
+    #
+    # Blocks until the QUIC handshake completes.
+    #
+    # ```
+    # client = QUIC::Client.connect("example.com", 443)
+    # ```
     def self.connect(host : String, port : Int32) : Client
       connect_with_config(host, port, ClientConfig.new)
     end
@@ -233,85 +256,162 @@ module QUIC
       Log.info { "Reconnected successfully" }
     end
 
-    # Check if early data (0-RTT) can be sent
-    # Returns true when 0-RTT is enabled and handshake hasn't completed yet
+    # Returns `true` if 0-RTT early data can currently be sent.
     #
-    # Only send idempotent requests (GET, HEAD) as early data!
+    # Returns `true` when 0-RTT resumption is configured and the handshake has
+    # not completed yet. Only send idempotent requests (`GET`, `HEAD`) as early data.
+    #
+    # ```
+    # if client.early_data_available?
+    #   stream = client.new_stream
+    #   stream.write("GET / HTTP/3\r\n".to_slice)
+    #   stream.flush
+    # end
+    # ```
     def early_data_available? : Bool
       session = @session
       return false unless session
       session.can_send_early_data?
     end
 
-    # Wait for QUIC handshake to complete
-    # Blocks the current fiber until handshake is done
+    # Blocks the current fiber until the QUIC handshake completes.
     #
-    # Call this before sending non-idempotent operations (POST, PUT, DELETE)
+    # Call this before sending non-idempotent operations (`POST`, `PUT`, `DELETE`)
+    # when 0-RTT is enabled.
+    #
+    # ```
+    # client.wait_for_handshake
+    # puts "0-RTT accepted: #{client.early_data_accepted?}"
+    # ```
     def wait_for_handshake : Nil
       @session.try(&.wait_for_handshake)
     end
 
-    # Check if 0-RTT early data was accepted by the server
-    # Only meaningful after handshake completes
+    # Returns `true` if 0-RTT early data was accepted by the server.
+    #
+    # Only meaningful after the handshake completes (`#wait_for_handshake`).
+    #
+    # ```
+    # client.wait_for_handshake
+    # if client.early_data_accepted?
+    #   puts "0-RTT succeeded!"
+    # end
+    # ```
     def early_data_accepted? : Bool
       session = @session
       return false unless session
       session.early_data_accepted?
     end
 
-    # Extract session ticket for future 0-RTT resumption
-    # Returns nil if handshake not complete or no ticket available
+    # Extracts a `SessionTicket` for future 0-RTT resumption, or `nil` if unavailable.
     #
-    # Applications should call this after wait_for_handshake and store
-    # the ticket for future connections.
+    # Call this after `#wait_for_handshake` and store the ticket in memory or
+    # serialize it via `SessionTicket#to_bytes` for future connections.
+    #
+    # ```
+    # client.wait_for_handshake
+    # if ticket = client.session_ticket
+    #   File.write("ticket.bin", ticket.to_bytes)
+    # end
+    # ```
     def session_ticket : SessionTicket?
       @session.try(&.extract_session_ticket_public)
     end
 
-    # Create a new stream
+    # Opens a new stream on the active session.
     #
-    # By default creates a bidirectional stream. Pass :unidirectional
-    # to create a unidirectional stream.
+    # Defaults to `:bidirectional`. Pass `:unidirectional` or
+    # `Stream::Kind::Unidirectional` for a one-way stream. If the connection has
+    # dropped, the client automatically reconnects before opening the stream.
     #
-    # If the connection has dropped, this will automatically reconnect.
+    # Raises `ConnectionClosed` if `#close` has been called.
+    #
+    # ```
+    # stream = client.new_stream
+    # stream.write("Hello!".to_slice)
+    # stream.flush
+    #
+    # uni = client.new_stream(:unidirectional)
+    # uni.write("One-way message".to_slice)
+    # uni.close
+    # ```
     def new_stream(kind : Stream::Kind | Symbol = :bidirectional) : Stream
       ensure_connected.open_stream(kind)
     end
 
-    # Returns the active streams for this client
+    # Returns a hash of active streams keyed by stream ID.
+    #
+    # ```
+    # puts "Active streams: #{client.streams.size}"
+    # ```
     def streams : Hash(UInt64, Stream)
       ensure_connected.streams
     end
 
-    # Send an unreliable QUIC DATAGRAM frame (RFC 9221)
+    # Sends an unreliable QUIC `DATAGRAM` frame (RFC 9221).
+    #
+    # Returns `true` if the datagram was accepted and queued for transmission.
+    #
+    # ```
+    # sent = client.send_datagram("telemetry-packet".to_slice)
+    # ```
     def send_datagram(data : Bytes) : Bool
       ensure_connected.send_datagram(data)
     end
 
-    # Register callback for incoming QUIC DATAGRAM frames (RFC 9221)
+    # Registers a callback invoked whenever a QUIC `DATAGRAM` frame (RFC 9221) arrives.
+    #
+    # ```
+    # client.on_datagram do |payload|
+    #   puts "Received datagram: #{String.new(payload)}"
+    # end
+    # ```
     def on_datagram(&block : Bytes ->) : Nil
       ensure_connected.on_datagram = block
     end
 
-    # Check if the connection is currently active
+    # Returns `true` if the underlying session is currently connected.
+    #
+    # ```
+    # puts "Connected!" if client.connected?
+    # ```
     def connected? : Bool
       @session.try(&.connected?) || false
     end
 
-    # Get current path information
+    # Returns the current network path (`PathInfo`) for this connection.
+    #
+    # ```
+    # path = client.path
+    # puts "Local: #{path.local}, Remote: #{path.remote}"
+    # ```
     def path : PathInfo
       ensure_connected.path
     end
 
-    # Initiate connection migration to a new local address
-    # This is for manual control - migration happens automatically by default
+    # Initiates connection migration to *new_local*.
+    #
+    # Provided for manual migration control; connection migration is otherwise
+    # handled automatically when network interfaces change.
+    #
+    # ```
+    # new_local = Socket::IPAddress.new("192.168.1.50", 0)
+    # client.migrate_to(new_local)
+    # ```
     def migrate_to(new_local : Socket::IPAddress)
       ensure_connected.migrate_to(new_local)
     end
 
-    # Close the client connection
+    # Closes the client connection and its underlying UDP endpoint.
     #
-    # After calling this, the client will not automatically reconnect.
+    # After calling `#close`, the client will not automatically reconnect;
+    # subsequent operations raise `ConnectionClosed`.
+    #
+    # - *error_code*: Optional application error code sent in `CONNECTION_CLOSE` (default: `0_u64`)
+    #
+    # ```
+    # client.close
+    # ```
     def close(error_code : UInt64 = 0_u64) : Nil
       @closed = true
       @session.try(&.close(error_code))

@@ -21,38 +21,49 @@ module QUIC
   # Advanced users can integrate it into custom event loops:
   #
   # ```
-  # endpoint = QUIC::Endpoint.new("0.0.0.0", 4433)
+  # endpoint = QUIC::Endpoint.new(host: "0.0.0.0", port: 4433)
   # endpoint.start
   #
-  # session = create_session(endpoint) # Create QUIC session
-  # loop = QUIC::TransportLoop.new(endpoint, session)
+  # loop_inst = QUIC::TransportLoop.new(endpoint, session)
   #
   # loop do
   #   now = QUIC.now_ns
-  #   loop.tick(now)
+  #   loop_inst.tick(now)
   #
-  #   # Sleep until next timeout or handle other events
   #   if timeout = session.next_timeout
-  #     sleep_duration = (timeout - now) / 1_000_000_000.0
-  #     sleep sleep_duration if sleep_duration > 0
+  #     sleep_ns = timeout > now ? timeout - now : 0_u64
+  #     sleep sleep_ns.nanoseconds if sleep_ns > 0
   #   end
   #
   #   break if session.closing?
   # end
   # ```
   class TransportLoop
+    # Logger for transport loop packet processing.
     Log = ::Log.for(self)
 
-    # The UDP endpoint for sending/receiving datagrams.
+    # The UDP endpoint for sending and receiving datagrams.
+    #
+    # ```
+    # addr = transport_loop.endpoint.bound_address
+    # ```
     getter endpoint : Endpoint
 
-    # The QUIC session managing connection state.
+    # The QUIC session whose connection state is driven by this loop.
+    #
+    # ```
+    # connected = transport_loop.session.connected?
+    # ```
     getter session : Session
 
-    # Creates a new transport loop.
+    # Creates a new transport loop binding *endpoint* and *session*.
     #
     # - *endpoint*: UDP endpoint for network I/O
     # - *session*: QUIC session to manage
+    #
+    # ```
+    # transport_loop = QUIC::TransportLoop.new(endpoint, session)
+    # ```
     def initialize(@endpoint : Endpoint, @session : Session)
     end
 
@@ -62,11 +73,15 @@ module QUIC
     # sending queued packets, receiving incoming datagrams, handling timeouts,
     # and generating packets for stream data.
     #
-    # - *now*: Current time in nanoseconds since epoch (use `QUIC.now_ns`)
-    # - *max_receive*: Maximum number of datagrams to receive per tick (0 = unlimited)
+    # - *now*: Current time in nanoseconds (use `QUIC.now_ns`)
+    # - *max_receive*: Maximum number of datagrams to receive per tick (`0` = unlimited)
     #
-    # The `max_receive` parameter can be used to limit processing time per tick,
-    # preventing a flood of incoming packets from blocking other operations.
+    # The *max_receive* parameter limits processing time per tick, preventing
+    # a burst of incoming packets from starving outbound flushes or timers.
+    #
+    # ```
+    # transport_loop.tick(QUIC.now_ns, max_receive: 10)
+    # ```
     def tick(now : UInt64, max_receive : Int32 = 0)
       flush_outbound
       process_inbound(max_receive)

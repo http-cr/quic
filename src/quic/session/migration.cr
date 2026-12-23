@@ -1,45 +1,82 @@
 module QUIC
   class Session
-    # Extract session ticket for 0-RTT resumption
-    # Returns nil if handshake not complete or no ticket available
+    # Extracts the session ticket for future 0-RTT resumption, or `nil` if unavailable.
     #
-    # Applications should call this after wait_for_handshake and store
-    # the ticket for future connections. The ticket can be kept in memory
-    # for same-process reuse, or serialized with `to_bytes` for persistence.
+    # Call this after `#wait_for_handshake` and store the ticket in memory or
+    # serialize it with `SessionTicket#to_bytes` for persistent storage.
+    #
+    # ```
+    # session.wait_for_handshake
+    # if ticket = session.extract_session_ticket_public
+    #   File.write("ticket.bin", ticket.to_bytes)
+    # end
+    # ```
     def extract_session_ticket_public : SessionTicket?
       @session_ticket
     end
 
-    # Check if 0-RTT early data was accepted by server
-    # Only meaningful after handshake completes and if 0-RTT was attempted
+    # Returns `true` if 0-RTT early data was accepted by the server.
+    #
+    # Only meaningful after the handshake completes and when 0-RTT was attempted.
+    #
+    # ```
+    # session.wait_for_handshake
+    # puts "0-RTT accepted: #{session.early_data_accepted?}"
+    # ```
     def early_data_accepted? : Bool
       @handshake_completed && @early_data_accepted
     end
 
-    # Check if we can send early data (0-RTT)
-    # True when 0-RTT is configured and handshake hasn't completed yet
+    # Returns `true` if 0-RTT early data can currently be sent.
+    #
+    # True when 0-RTT resumption was configured and the handshake has not yet completed.
+    #
+    # ```
+    # if session.can_send_early_data?
+    #   stream = session.open_stream
+    #   stream.write("GET / HTTP/3\r\n".to_slice)
+    # end
+    # ```
     def can_send_early_data? : Bool
       @early_data_attempted && !@handshake_completed
     end
 
+    # Callback invoked by ngtcp2 when the server rejects 0-RTT early data.
+    #
+    # Marks early data as rejected; ngtcp2 automatically retransmits any
+    # early stream data over 1-RTT.
+    #
+    # ```
+    # session.on_tls_early_data_rejected
+    # session.early_data_accepted? # => false
+    # ```
     def on_tls_early_data_rejected
       Log.info { "0-RTT early data rejected by server" }
       # Early data will be automatically retransmitted on 1-RTT by ngtcp2
       @early_data_accepted = false
     end
 
-    # Returns the current network path for this session.
+    # Returns the current network path (`PathInfo`) for this session.
     #
-    # The path includes both the local (endpoint) and remote addresses.
-    # This may change during the session's lifetime due to connection migration.
+    # Includes both the local endpoint address and the remote peer address.
+    #
+    # ```
+    # path = session.path
+    # puts "#{path.local} -> #{path.remote}"
+    # ```
     def path : PathInfo
       PathInfo.new(@endpoint.bound_address, @remote_address)
     end
 
-    # Returns all Source Connection IDs for this session.
+    # Returns all active Source Connection IDs (SCIDs) for this session.
     #
-    # Connection IDs are used by QUIC for connection migration and load balancing.
-    # Returns CIDs as `Bytes` for easy comparison and storage.
+    # Connection IDs are used by QUIC for connection migration and packet routing.
+    #
+    # ```
+    # session.scids.each do |cid|
+    #   puts "SCID: #{cid.hexstring}"
+    # end
+    # ```
     def scids : Array(Bytes)
       conn = @connection
       return [] of Bytes unless conn
@@ -60,7 +97,7 @@ module QUIC
       result
     end
 
-    # Initiates connection migration to a new local address.
+    # Initiates connection migration to *new_local*.
     #
     # Connection migration allows a QUIC connection to survive network changes
     # (e.g., switching from Wi-Fi to cellular). Migration is automatic by default;
@@ -68,10 +105,7 @@ module QUIC
     #
     # - *new_local*: The new local IP address to migrate to
     #
-    # Raises `NotImplementedError` for IPv6 addresses (not yet supported).
-    #
     # ```
-    # # Manually migrate to a new local address
     # new_addr = Socket::IPAddress.new("192.168.1.100", 0)
     # session.migrate_to(new_addr)
     # ```
@@ -95,12 +129,34 @@ module QUIC
       end
     end
 
+    # Callback invoked by ngtcp2 when path validation begins for a new network path.
+    #
+    # Subclasses can override this hook to observe path validation attempts.
+    #
+    # ```
+    # class MigrationSession < QUIC::Session
+    #   def on_begin_path_validation(path, old_path)
+    #     super
+    #     puts "Validating new path..."
+    #   end
+    # end
+    # ```
     def on_begin_path_validation(path : Pointer(Ngtcp2::LibNgtcp2::Path), old_path : Pointer(Ngtcp2::LibNgtcp2::Path))
       Log.debug { "Path validation starting" }
       # User applications can override this to handle path validation events
       # This is called when the connection begins validating a new network path
     end
 
+    # Callback invoked by ngtcp2 when path validation finishes.
+    #
+    # When *result* is `0` (success), invokes `#on_path_change` with the old and
+    # new `PathInfo` values.
+    #
+    # ```
+    # session.on_path_change = ->(old_path : QUIC::PathInfo, new_path : QUIC::PathInfo) do
+    #   puts "Validated migration: #{old_path} -> #{new_path}"
+    # end
+    # ```
     def on_path_validation(flags : UInt32, path : Pointer(Ngtcp2::LibNgtcp2::Path), old_path : Pointer(Ngtcp2::LibNgtcp2::Path), result : Int32)
       # Path validation result: 0 = success, non-zero = failure
       if result == 0
@@ -117,6 +173,16 @@ module QUIC
       end
     end
 
+    # Callback invoked by ngtcp2 to generate a new Connection ID of length *cidlen*.
+    #
+    # Populates *cid* with cryptographically random bytes and notifies
+    # `#on_new_connection_id` so `Server` can update its CID routing table.
+    #
+    # ```
+    # session.on_new_connection_id = ->(cid_bytes : Bytes) do
+    #   puts "Tracking new CID: #{cid_bytes.hexstring}"
+    # end
+    # ```
     def on_get_new_connection_id(cid : Ngtcp2::ConnectionID, token : Bytes, cidlen : LibC::SizeT)
       # ngtcp2 is requesting us to generate a new Connection ID
       # For now, just generate random bytes and notify the Server if it needs to track this
@@ -134,6 +200,16 @@ module QUIC
       @on_new_connection_id.try(&.call(cid_bytes))
     end
 
+    # Callback invoked by ngtcp2 when a local Connection ID *cid* is retired.
+    #
+    # Notifies `#on_remove_connection_id` so `Server` can remove the CID from
+    # its packet routing table.
+    #
+    # ```
+    # session.on_remove_connection_id = ->(cid_bytes : Bytes) do
+    #   puts "Retired CID: #{cid_bytes.hexstring}"
+    # end
+    # ```
     def on_remove_connection_id(cid : Ngtcp2::ConnectionID)
       # ngtcp2 is retiring this Connection ID
       cid_bytes = cid.data[0, cid.size].clone

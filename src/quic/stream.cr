@@ -49,16 +49,21 @@ module QUIC
   # stream.close
   #
   # # Or close with error code
-  # stream.close(error_code: 0x010B) # HTTP/3 REQUEST_CANCELLED
+  # stream.close(error_code: 0x010B_u64) # HTTP/3 REQUEST_CANCELLED
   # ```
   class Stream < IO
     # The type of stream: bidirectional or unidirectional.
     #
     # In QUIC, stream types determine data flow direction:
-    # - **Bidirectional**: Both peers can send and receive on the stream
-    # - **Unidirectional**: Only the stream initiator can send data
+    # - `Bidirectional`: Both peers can send and receive on the stream
+    # - `Unidirectional`: Only the stream initiator can send data
     #
     # The stream type is determined when the stream is created and cannot change.
+    #
+    # ```
+    # stream = session.open_stream(QUIC::Stream::Kind::Unidirectional)
+    # stream.kind.unidirectional? # => true
+    # ```
     enum Kind
       # Both peers can send and receive data on this stream.
       Bidirectional
@@ -66,23 +71,39 @@ module QUIC
       Unidirectional
     end
 
-    # The session this stream belongs to.
+    # The parent `Session` this stream belongs to.
+    #
+    # ```
+    # peer = stream.session.remote_address
+    # ```
     getter session : Session
 
     # The unique stream ID assigned by QUIC.
+    #
+    # ```
+    # puts "Stream ##{stream.id}"
+    # ```
     getter id : UInt64
 
-    # The type of this stream (bidirectional or unidirectional).
+    # The type of this stream (`Kind::Bidirectional` or `Kind::Unidirectional`).
+    #
+    # ```
+    # puts stream.kind
+    # ```
     getter kind : Kind
 
     # Creates a new stream.
     #
-    # Streams are typically created through `Session#open_stream` rather than
-    # constructed directly.
+    # Streams are typically created through `Session#open_stream` or
+    # `Client#new_stream` rather than constructed directly.
     #
     # - *session*: The parent session
     # - *id*: The QUIC stream ID
     # - *kind*: The stream type
+    #
+    # ```
+    # stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
+    # ```
     def initialize(@session : Session, @id : UInt64, @kind : Kind)
       @write_buffer = IO::Memory.new # Buffer for data to be sent
       @read_buffer = IO::Memory.new  # Buffer for received data
@@ -93,68 +114,99 @@ module QUIC
       @closed = false                # Whether stream is closed
     end
 
-    # Returns true if this is a bidirectional stream.
+    # Returns `true` if this is a bidirectional stream.
     #
     # Bidirectional streams allow both peers to send and receive data.
+    #
+    # ```
+    # stream = session.open_stream(:bidirectional)
+    # stream.bidirectional? # => true
+    # ```
     def bidirectional? : Bool
       @kind == Kind::Bidirectional
     end
 
-    # Returns true if this is a unidirectional stream.
+    # Returns `true` if this is a unidirectional stream.
     #
     # Unidirectional streams only allow the initiator to send data.
+    #
+    # ```
+    # stream = session.open_stream(:unidirectional)
+    # stream.unidirectional? # => true
+    # ```
     def unidirectional? : Bool
       @kind == Kind::Unidirectional
     end
 
-    # Writes data to the stream's send buffer.
+    # Writes *slice* to the stream's send buffer.
     #
-    # Data is buffered until `#flush` is called or the buffer is full.
-    # This implements the `IO` interface.
+    # Data is buffered until `#flush` is called or the transport loop sends it.
+    # Implements Crystal's `IO#write`.
     #
-    # - *slice*: The data to write
+    # Raises if the stream has already been finished with `#finish`.
     #
-    # Raises an error if the stream has already been finished with `#finish`.
+    # ```
+    # stream.write("Hello, QUIC!".to_slice)
+    # stream.flush
+    # ```
     def write(slice : Bytes) : Nil
       raise "Stream write finished" if @fin_sent
       @write_buffer.write(slice)
       nil
     end
 
-    # Flushes buffered write data, forcing it to be sent immediately.
+    # Flushes buffered write data, triggering immediate transmission via the session.
     #
-    # Triggers the session's send loop to transmit any pending data.
-    # This implements the `IO` interface.
+    # Implements Crystal's `IO#flush`.
+    #
+    # ```
+    # stream.write("ping".to_slice)
+    # stream.flush
+    # ```
     def flush : Nil
       @session.send_stream_data
       nil
     end
 
-    # Marks the stream as finished for writing (sends FIN flag).
+    # Marks the stream as finished for writing (schedules a FIN flag).
     #
     # After calling this, no more data can be written to the stream.
-    # For the standard IO interface, use `#close` instead.
+    # For the standard `IO` interface, use `#close` instead.
+    #
+    # ```
+    # stream.write("final chunk".to_slice)
+    # stream.finish
+    # stream.flush
+    # ```
     def finish
       @fin_sent = true
     end
 
-    # Returns true if there is data pending to be sent.
+    # Returns `true` if there is buffered data or a FIN flag pending transmission.
     #
-    # Used internally by the session to determine which streams need processing.
+    # Used internally by `Session` to find streams that need packet generation.
+    #
+    # ```
+    # stream.write("hello".to_slice)
+    # stream.has_pending_data? # => true
+    # ```
     def has_pending_data? : Bool
       buffered_size = @write_buffer.tell
       (@send_offset < buffered_size) || @fin_sent
     end
 
-    # Gets pending data to be sent to ngtcp2.
+    # Retrieves pending data to be handed to ngtcp2 for transmission.
     #
-    # Returns an array of data vectors and whether the FIN flag should be set.
-    # Used internally by the session to retrieve data for transmission.
+    # Used internally by `Session` to construct `STREAM` frames.
     #
-    # - *max_size*: Maximum amount of data to retrieve (default: 16384 bytes)
+    # - *max_size*: Maximum number of bytes to retrieve (default: `16384`)
     #
-    # Returns a tuple of `{Array(Ngtcp2::LibNgtcp2::Vec), Bool}` where the
-    # second element indicates if this is the final chunk (FIN flag).
+    # Returns `{Array(Ngtcp2::LibNgtcp2::Vec), Bool}` where the boolean indicates
+    # whether the FIN flag should be set on this chunk.
+    #
+    # ```
+    # vecs, fin = stream.get_send_data(max_size: 4096)
+    # ```
     def get_send_data(max_size : Int32 = 16384) : {Array(Ngtcp2::LibNgtcp2::Vec), Bool}
       return {[] of Ngtcp2::LibNgtcp2::Vec, false} unless has_pending_data?
 
@@ -183,10 +235,14 @@ module QUIC
 
     # Commits sent data, advancing the send offset.
     #
-    # Called internally after data has been successfully sent to update
-    # buffer tracking. If all buffered data has been sent, the buffer is reset.
+    # Called internally after ngtcp2 accepts stream data for transmission.
+    # Once all buffered data has been sent, the write buffer is cleared.
     #
     # - *amount*: Number of bytes that were successfully sent
+    #
+    # ```
+    # stream.commit_send_data(data_written)
+    # ```
     def commit_send_data(amount : Int64)
       @send_offset += amount.to_i
 
@@ -199,13 +255,16 @@ module QUIC
       end
     end
 
-    # Processes received data from the peer.
+    # Appends received data from the remote peer into the stream's read buffer.
     #
-    # Appends data to the read buffer and updates the FIN status.
-    # Used internally when the session receives stream data.
+    # Called internally when `Session` receives a `STREAM` frame for this stream.
     #
     # - *data*: The received data bytes
-    # - *fin*: Whether the peer sent the FIN flag (end of stream)
+    # - *fin*: Whether the peer set the FIN flag (end of stream)
+    #
+    # ```
+    # stream.receive_data("hello".to_slice, fin: true)
+    # ```
     def receive_data(data : Bytes, fin : Bool)
       unless data.empty?
         # Seek to end to append data (don't overwrite existing data)
@@ -215,15 +274,17 @@ module QUIC
       @fin_received = fin
     end
 
-    # Reads data from the stream into the provided buffer.
+    # Reads received data from the stream into *slice*.
     #
-    # This implements the `IO` interface. Reads up to `slice.size` bytes
-    # from the read buffer.
+    # Implements Crystal's `IO#read`. Copies up to `slice.size` bytes from the
+    # read buffer and returns the number of bytes read, or `0` if no data is
+    # currently buffered.
     #
-    # - *slice*: Buffer to read data into
-    #
-    # Returns the number of bytes read (may be less than `slice.size`).
-    # Returns 0 if no data is available.
+    # ```
+    # buf = Bytes.new(1024)
+    # bytes_read = stream.read(buf)
+    # puts String.new(buf[0, bytes_read]) if bytes_read > 0
+    # ```
     def read(slice : Bytes) : Int32
       available = available_to_read
       return 0 if available == 0
@@ -242,35 +303,58 @@ module QUIC
       to_read
     end
 
-    # Returns the number of bytes available to read.
+    # Returns the number of unread bytes currently buffered on this stream.
+    #
+    # ```
+    # if stream.available_to_read > 0
+    #   buf = Bytes.new(stream.available_to_read)
+    #   stream.read(buf)
+    # end
+    # ```
     def available_to_read : Int32
       (@read_buffer.size - @read_pos).to_i
     end
 
-    # Returns true if the peer has finished sending data and all data has been read.
+    # Returns `true` if the peer has sent FIN and all buffered data has been read.
     #
-    # This indicates the stream can be safely closed from the read side.
+    # ```
+    # until stream.finished_reading?
+    #   # read more data
+    # end
+    # ```
     def finished_reading? : Bool
       @fin_received && available_to_read == 0
     end
 
-    # Returns true if we have finished writing and all data has been sent.
+    # Returns `true` if `#finish` has been called and all buffered write data has been sent.
     #
-    # This indicates all local data has been transmitted to the peer.
+    # ```
+    # stream.finish
+    # stream.flush
+    # puts "All sent!" if stream.finished_writing?
+    # ```
     def finished_writing? : Bool
       @fin_sent && @send_offset >= @write_buffer.tell
     end
 
-    # Close the stream (IO interface)
-    # Marks the stream as finished for writing
+    # Closes the stream (`IO` interface).
     #
-    # If error_code is provided and non-zero, sends RESET_STREAM to abort the stream
-    # with the specified application error code. Otherwise, sends FIN for graceful closure.
+    # If *error_code* is `0` (default), gracefully marks the write side finished
+    # by sending a FIN frame. If *error_code* is non-zero, aborts the stream by
+    # sending a `RESET_STREAM` frame with the specified application error code.
     #
-    # HTTP/3 error codes example:
-    # - 0x0100: H3_NO_ERROR (graceful shutdown)
-    # - 0x010B: H3_REQUEST_CANCELLED
-    # - 0x0102: H3_INTERNAL_ERROR
+    # Common HTTP/3 error codes:
+    # - `0x0100_u64`: `H3_NO_ERROR` (graceful shutdown)
+    # - `0x010B_u64`: `H3_REQUEST_CANCELLED`
+    # - `0x0102_u64`: `H3_INTERNAL_ERROR`
+    #
+    # ```
+    # # Graceful close (sends FIN)
+    # stream.close
+    #
+    # # Abort stream with an application error code (sends RESET_STREAM)
+    # stream.close(error_code: 0x010B_u64)
+    # ```
     def close(error_code : UInt64 = 0) : Nil
       return if @closed
 
@@ -286,7 +370,12 @@ module QUIC
       nil
     end
 
-    # Check if stream is closed (IO interface)
+    # Returns `true` if the stream has been closed or both sides have exchanged FIN.
+    #
+    # ```
+    # stream.close
+    # stream.closed? # => true
+    # ```
     def closed? : Bool
       @closed || (@fin_sent && @fin_received)
     end

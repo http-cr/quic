@@ -1,11 +1,10 @@
 module QUIC
-  # Context passed through handler chain for each stream
+  # Context passed through the handler chain for each incoming stream.
   #
-  # The context provides access to both the stream being handled
-  # and the session it belongs to, allowing handlers to access
+  # The context provides access to both the `Stream` being handled
+  # and the `Session` it belongs to, allowing `Handler` middleware to inspect
   # session-level information while processing individual streams.
   #
-  # Example:
   # ```
   # class MyHandler
   #   include QUIC::Handler
@@ -19,9 +18,26 @@ module QUIC
   # end
   # ```
   class Context
+    # Returns the `Stream` being processed by the handler chain.
+    #
+    # ```
+    # stream = context.stream
+    # stream.puts "Hello!"
+    # ```
     getter stream : Stream
+
+    # Returns the `Session` that owns `stream`.
+    #
+    # ```
+    # peer = context.session.remote_address
+    # ```
     getter session : Session
 
+    # Creates a new `Context` for *stream* belonging to *session*.
+    #
+    # ```
+    # context = QUIC::Context.new(stream, session)
+    # ```
     def initialize(@stream : Stream, @session : Session)
     end
   end

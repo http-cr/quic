@@ -47,14 +47,35 @@ module QUIC
     # Bundles together the ngtcp2 connection, path storage, and crypto context.
     # All three components must be kept alive together and destroyed in the
     # correct order (connection first, then crypto context).
+    #
+    # ```
+    # result = factory.create_client(local_addr, remote_addr, callbacks)
+    # conn = result.connection
+    # path = result.path_storage
+    # factory.destroy(conn, result.crypto_context)
+    # ```
     struct ConnectionResult
       # The ngtcp2 QUIC connection handle.
+      #
+      # ```
+      # conn = result.connection
+      # ```
       getter connection : Ngtcp2::Connection
 
       # Path storage containing local and remote addresses.
+      #
+      # ```
+      # path_storage = result.path_storage
+      # ```
       getter path_storage : Ngtcp2::PathStorage
 
-      # TLS crypto context (nil if TLS is not used).
+      # TLS crypto context (`nil` if TLS is not used).
+      #
+      # ```
+      # if crypto = result.crypto_context
+      #   ssl = crypto.ssl
+      # end
+      # ```
       getter crypto_context : Ngtcp2::CryptoContext?
 
       # Creates a new connection result.
@@ -62,6 +83,10 @@ module QUIC
       # - *connection*: The ngtcp2 connection
       # - *path_storage*: Path storage with addresses
       # - *crypto_context*: Optional crypto context for TLS
+      #
+      # ```
+      # result = QUIC::ConnectionFactory::ConnectionResult.new(connection, path_storage, crypto_context)
+      # ```
       def initialize(@connection, @path_storage, @crypto_context = nil)
       end
     end
@@ -70,7 +95,11 @@ module QUIC
     #
     # - *settings*: ngtcp2 settings to use for connections
     # - *transport_params*: Transport parameters for QUIC connections
-    # - *ssl_context*: Optional SSL context for TLS (nil for testing without TLS)
+    # - *ssl_context*: Optional SSL context for TLS (`nil` for testing without TLS)
+    #
+    # ```
+    # factory = QUIC::ConnectionFactory.new(settings, transport_params, ssl_context)
+    # ```
     def initialize(
       @settings : Ngtcp2::Settings,
       @transport_params : Ngtcp2::TransportParams,
@@ -89,6 +118,15 @@ module QUIC
     # - *hostname*: Optional SNI hostname for TLS (recommended for clients)
     #
     # Returns a `ConnectionResult` containing the connection and associated resources.
+    #
+    # ```
+    # result = factory.create_client(
+    #   local_address: local_addr,
+    #   remote_address: remote_addr,
+    #   callbacks: callbacks,
+    #   hostname: "example.com"
+    # )
+    # ```
     def create_client(
       local_address : Socket::IPAddress,
       remote_address : Socket::IPAddress,
@@ -130,6 +168,17 @@ module QUIC
     # - *client_version*: QUIC version chosen by the client
     #
     # Returns a `ConnectionResult` containing the connection and associated resources.
+    #
+    # ```
+    # result = factory.create_server(
+    #   local_address: local_addr,
+    #   remote_address: remote_addr,
+    #   callbacks: callbacks,
+    #   dcid: dcid,
+    #   scid: scid,
+    #   client_version: QUIC::PROTO_VER_V1
+    # )
+    # ```
     def create_server(
       local_address : Socket::IPAddress,
       remote_address : Socket::IPAddress,
@@ -171,6 +220,10 @@ module QUIC
     #
     # This method should be called when closing a session to ensure all
     # ngtcp2 and OpenSSL resources are properly released.
+    #
+    # ```
+    # factory.destroy(result.connection, result.crypto_context)
+    # ```
     def destroy(connection : Ngtcp2::Connection, crypto_context : Ngtcp2::CryptoContext?)
       connection.destroy
       # Explicitly destroy CryptoContext AFTER connection to ensure proper cleanup order

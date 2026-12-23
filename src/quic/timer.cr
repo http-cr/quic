@@ -32,35 +32,62 @@ module QUIC
     @deadline : UInt64?
 
     # Creates a new timer with no deadline set.
+    #
+    # ```
+    # timer = QUIC::Timer.new
+    # timer.deadline? # => nil
+    # ```
     def initialize
       @deadline = nil
     end
 
     # Sets the timer deadline.
     #
-    # - *deadline*: Absolute deadline in nanoseconds since epoch
+    # - *deadline*: Absolute deadline in nanoseconds (using `QUIC.now_ns`)
+    #
+    # ```
+    # timer = QUIC::Timer.new
+    # timer.set(QUIC.now_ns + 5_000_000_000_u64)
+    # ```
     def set(deadline : UInt64)
       @deadline = deadline
     end
 
     # Clears the timer, removing any set deadline.
+    #
+    # ```
+    # timer.clear
+    # timer.deadline? # => nil
+    # ```
     def clear
       @deadline = nil
     end
 
-    # Returns the current deadline if set, or nil if no deadline is active.
+    # Returns the current deadline if set, or `nil` if no deadline is active.
     #
-    # Returns the absolute deadline in nanoseconds since epoch.
+    # Returns the absolute deadline in nanoseconds.
+    #
+    # ```
+    # if deadline = timer.deadline?
+    #   puts "Next deadline at #{deadline} ns"
+    # end
+    # ```
     def deadline? : UInt64?
       @deadline
     end
 
-    # Checks if the timer has expired relative to the given time.
+    # Checks if the timer has expired relative to *now*.
     #
-    # - *now*: Current time in nanoseconds since epoch
+    # - *now*: Current time in nanoseconds (using `QUIC.now_ns`)
     #
-    # Returns true if the deadline has been reached or passed, false otherwise.
-    # Always returns false if no deadline is set.
+    # Returns `true` if the deadline has been reached or passed, `false` otherwise.
+    # Always returns `false` if no deadline is set.
+    #
+    # ```
+    # if timer.expired?(QUIC.now_ns)
+    #   puts "Timer expired"
+    # end
+    # ```
     def expired?(now : UInt64) : Bool
       if deadline = @deadline
         now >= deadline
@@ -69,12 +96,15 @@ module QUIC
       end
     end
 
-    # Returns the remaining time until the deadline.
+    # Returns the remaining time in nanoseconds until the deadline.
     #
-    # - *now*: Current time in nanoseconds since epoch
+    # - *now*: Current time in nanoseconds (using `QUIC.now_ns`)
     #
-    # Returns the number of nanoseconds remaining until the deadline,
-    # or 0 if the deadline has passed or no deadline is set.
+    # Returns `0_u64` if the deadline has passed or no deadline is set.
+    #
+    # ```
+    # remaining_ns = timer.remaining(QUIC.now_ns)
+    # ```
     def remaining(now : UInt64) : UInt64
       if deadline = @deadline
         now >= deadline ? 0_u64 : deadline - now

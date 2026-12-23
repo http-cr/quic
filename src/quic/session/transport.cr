@@ -1,66 +1,83 @@
 module QUIC
   class Session
-    # Queues a datagram for transmission.
+    # Queues an encoded QUIC datagram *payload* for outbound transmission.
     #
-    # Used internally by the session to queue outgoing QUIC packets.
-    # The datagram will be sent by `TransportLoop` during the next tick.
+    # Outgoing datagrams are drained and sent over the UDP socket by
+    # `TransportLoop` or `Server` via `#dequeue_datagrams`.
     #
-    # - *payload*: The packet data to send
+    # ```
+    # session.queue_datagram(packet_bytes)
+    # ```
     def queue_datagram(payload : Bytes)
       @pending_datagrams << payload.dup
     end
 
-    # Dequeues all pending datagrams for transmission.
+    # Dequeues and returns all pending outbound datagrams, clearing the queue.
     #
-    # Returns an array of datagrams ready to be sent, clearing the internal queue.
-    # Used internally by `TransportLoop`.
+    # Used by `TransportLoop` and `Server` to flush queued QUIC packets to UDP.
+    #
+    # ```
+    # session.dequeue_datagrams.each do |payload|
+    #   endpoint.send_datagram(payload, session.remote_address)
+    # end
+    # ```
     def dequeue_datagrams : Array(Bytes)
       queued = @pending_datagrams.dup
       @pending_datagrams.clear
       queued
     end
 
-    # Processes an incoming datagram from the remote peer.
+    # Processes an incoming UDP datagram *payload* received from *remote*.
     #
-    # Feeds the datagram into the ngtcp2 connection state machine for processing.
-    # This may trigger callbacks for stream data, handshake completion, etc.
+    # Feeds the packet into the ngtcp2 connection state machine, queuing any
+    # response packets and invoking stream, handshake, or datagram callbacks.
     #
-    # - *payload*: The received packet data
-    # - *remote*: The source address of the packet
+    # ```
+    # if dgram = endpoint.receive_datagram
+    #   session.receive_datagram(dgram.payload, dgram.remote)
+    # end
+    # ```
     def receive_datagram(payload : Bytes, remote : Socket::IPAddress)
       handle_datagram_internal(payload, remote)
     end
 
-    # Schedules a timeout at the specified deadline.
+    # Schedules a connection timeout at *deadline* (nanoseconds from `QUIC.now_ns`).
     #
-    # Used internally to manage QUIC connection timeouts and retransmissions.
-    #
-    # - *deadline*: Absolute deadline in nanoseconds since epoch
+    # ```
+    # session.schedule_timeout(QUIC.now_ns + 1_000_000_000_u64)
+    # ```
     def schedule_timeout(deadline : UInt64)
       @timer.set(deadline)
     end
 
-    # Clears any scheduled timeout.
+    # Clears any currently scheduled connection timeout.
     #
-    # Used internally when a timeout is no longer needed (e.g., after receiving an ACK).
+    # ```
+    # session.clear_timeout
+    # ```
     def clear_timeout
       @timer.clear
     end
 
-    # Returns the next scheduled timeout deadline, if any.
+    # Returns the next scheduled timeout deadline in nanoseconds, or `nil` if none.
     #
-    # Returns the absolute deadline in nanoseconds since epoch, or nil if no timeout
-    # is scheduled.
+    # ```
+    # if deadline = session.next_timeout
+    #   puts "Next timeout at #{deadline} ns"
+    # end
+    # ```
     def next_timeout : UInt64?
       @timer.deadline?
     end
 
-    # Handles a timeout event if the deadline has been reached.
+    # Processes connection timeouts if the scheduled deadline has expired by *now*.
     #
-    # Processes connection timeouts and triggers retransmissions as needed.
-    # Called by `TransportLoop` on each tick.
+    # Triggers retransmissions or idle closure via ngtcp2 as needed.
+    # Called on each `TransportLoop#tick`.
     #
-    # - *now*: Current time in nanoseconds since epoch
+    # ```
+    # session.handle_timeout(QUIC.now_ns)
+    # ```
     def handle_timeout(now : UInt64)
       return unless @timer.expired?(now)
 
@@ -68,14 +85,28 @@ module QUIC
       on_timeout_internal(now)
     end
 
-    # Wait for handshake to complete
-    # Blocks the current fiber until handshake is done
+    # Blocks the current fiber until the QUIC/TLS handshake completes.
+    #
+    # Returns immediately if `#handshake_completed?` is already `true`.
+    #
+    # ```
+    # session.wait_for_handshake
+    # stream = session.open_stream
+    # ```
     def wait_for_handshake : Nil
       return if @handshake_completed
       @handshake_channel.receive
     end
 
-    # Callback handler called from ngtcp2 when handshake completes
+    # Callback invoked by ngtcp2 when the QUIC/TLS handshake completes.
+    #
+    # Updates 0-RTT acceptance state, extracts a `SessionTicket` for client
+    # sessions, and wakes any fibers waiting in `#wait_for_handshake`.
+    #
+    # ```
+    # session.on_handshake_completed
+    # session.handshake_completed? # => true
+    # ```
     def on_handshake_completed
       @handshake_completed = true
 

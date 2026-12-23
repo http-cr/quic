@@ -55,12 +55,21 @@ module QUIC
   #
   # See `Client` and `Server` for higher-level interfaces.
   class Session
+    # Logger for session lifecycle, handshake, and transport events.
     Log = ::Log.for(self)
 
     # Configuration for this session's QUIC connection.
+    #
+    # ```
+    # puts session.config.max_idle_timeout
+    # ```
     getter config : Config
 
-    # SSL/TLS context for this session (nil for testing without TLS).
+    # SSL/TLS context for this session (`nil` for testing without TLS).
+    #
+    # ```
+    # ssl_ctx = session.ssl_context
+    # ```
     getter ssl_context : OpenSSL::SSL::Context?
 
     # The role of this session in the QUIC connection.
@@ -68,6 +77,11 @@ module QUIC
     # Determines whether this session acts as a client (initiates connections)
     # or server (accepts connections). This affects stream ID allocation,
     # handshake behavior, and connection ID management.
+    #
+    # ```
+    # config = QUIC::Config.new(role: QUIC::Session::Role::Client)
+    # config.role.client? # => true
+    # ```
     enum Role
       # Session initiated a connection to a remote server.
       Client
@@ -76,39 +90,97 @@ module QUIC
     end
 
     # The UDP endpoint used for sending and receiving datagrams.
+    #
+    # ```
+    # local_addr = session.endpoint.bound_address
+    # ```
     getter endpoint : Endpoint
 
     # The remote peer's IP address and port.
+    #
+    # ```
+    # puts "Connected to #{session.remote_address}"
+    # ```
     getter remote_address : Socket::IPAddress
 
-    # The role of this session (`:client` or `:server`).
+    # The role of this session (`Role::Client` or `Role::Server`).
+    #
+    # ```
+    # puts "Acting as server" if session.role.server?
+    # ```
     getter role : Role
 
     # The timer managing connection timeouts and retransmissions.
+    #
+    # ```
+    # deadline = session.timer.deadline?
+    # ```
     getter timer : Timer
 
-    # Returns true if the TLS handshake has completed successfully.
+    # Returns `true` if the TLS handshake has completed successfully.
+    #
+    # ```
+    # puts "Ready" if session.handshake_completed?
+    # ```
     getter? handshake_completed : Bool = false
 
-    # Connection migration callback (for power users)
+    # Callback invoked when connection migration validates a new network path.
+    #
+    # Receives the previous `PathInfo` and the new `PathInfo`.
+    #
+    # ```
+    # session.on_path_change = ->(old_path : QUIC::PathInfo, new_path : QUIC::PathInfo) do
+    #   puts "Migrated from #{old_path} to #{new_path}"
+    # end
+    # ```
     property on_path_change : Proc(PathInfo, PathInfo, Nil)?
 
-    # Connection ID management callbacks (for Server CID routing)
-    property on_new_connection_id : Proc(Bytes, Nil)?    # Called with: new_cid_bytes
-    property on_remove_connection_id : Proc(Bytes, Nil)? # Called with: removed_cid_bytes
+    # Callback invoked when ngtcp2 generates a new local Connection ID.
+    #
+    # Used by `Server` to register new CIDs in its packet routing table.
+    #
+    # ```
+    # session.on_new_connection_id = ->(cid : Bytes) do
+    #   puts "New CID: #{cid.hexstring}"
+    # end
+    # ```
+    property on_new_connection_id : Proc(Bytes, Nil)?
 
-    # Callback invoked synchronously when a new remote-initiated stream is created
+    # Callback invoked when ngtcp2 retires a local Connection ID.
+    #
+    # Used by `Server` to remove retired CIDs from its packet routing table.
+    #
+    # ```
+    # session.on_remove_connection_id = ->(cid : Bytes) do
+    #   puts "Removed CID: #{cid.hexstring}"
+    # end
+    # ```
+    property on_remove_connection_id : Proc(Bytes, Nil)?
+
+    # Callback invoked synchronously when a new remote-initiated stream is created.
+    #
+    # ```
+    # session.on_stream_opened = ->(stream : QUIC::Stream) do
+    #   puts "Remote opened stream #{stream.id}"
+    # end
+    # ```
     property on_stream_opened : Proc(Stream, Nil)?
 
     # Handler for processing streams (set by Server)
     @handler : SessionHandler?
     @streams : Hash(UInt64, Stream) = {} of UInt64 => Stream
 
-    # Returns all active streams for this session.
+    # Returns all active streams for this session, keyed by stream ID.
     #
     # In production code, streams are typically handled via `SessionHandler` callbacks
     # rather than accessed directly. This getter is primarily for testing and advanced
     # use cases where manual stream management is needed.
+    #
+    # ```
+    # session.streams.each do |id, stream|
+    #   puts "Stream #{id}: closed=#{stream.closed?}"
+    # end
+    # ```
     getter streams : Hash(UInt64, Stream)
 
     @session_ticket : SessionTicket? = nil
@@ -120,9 +192,19 @@ module QUIC
     @connection_factory : ConnectionFactory?
     @connection_result : ConnectionFactory::ConnectionResult?
 
-    # FFI connection state (merged from backend)
+    # Monotonic nanosecond clock proc used for ngtcp2 timestamps.
+    #
+    # Defaults to `-> { QUIC.now_ns }` and can be overridden in `Session.new`
+    # for deterministic timeout testing.
+    #
+    # ```
+    # fake_time = 1_000_000_u64
+    # clock : QUIC::Session::Clock = -> { fake_time }
+    # session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, clock: clock)
+    # ```
     alias Clock = Proc(UInt64)
 
+    # Default transmit packet buffer size in bytes (1452 bytes).
     DEFAULT_PACKET_BUFFER = 1_452
 
     @connection : Ngtcp2::Connection?
@@ -136,7 +218,13 @@ module QUIC
     @shutting_down : Bool = false
     @shutdown_deadline : Time::Instant? = nil
 
-    # RFC 9221 QUIC Datagram callback & ID counter
+    # Callback invoked when an unreliable QUIC `DATAGRAM` frame (RFC 9221) is received.
+    #
+    # ```
+    # session.on_datagram = ->(payload : Bytes) do
+    #   puts "Received datagram (#{payload.size} bytes)"
+    # end
+    # ```
     property on_datagram : Proc(Bytes, Nil)?
     @next_dgram_id : UInt64 = 0_u64
     @tx_buffer : Bytes = Bytes.new(DEFAULT_PACKET_BUFFER)
@@ -145,9 +233,32 @@ module QUIC
     @early_data_attempted : Bool = false
     @early_data_accepted : Bool = false
 
-    # Creates a new QUIC session and blocks until handshake completes (if ssl_context provided and auto_start_transport is true)
-    # Parameters for testing: `auto_start_transport`, `defer_start` (for server sessions that need transport_params configured first), `clock` (for deterministic timestamp testing)
-    # Internal parameter: `resume_ticket` for 0-RTT resumption (used by Client for automatic reconnection)
+    # Creates a new QUIC session.
+    #
+    # When *ssl_context* is provided and *auto_start_transport* is `true` (and
+    # *defer_start* is `false`), this constructor starts the background transport
+    # loop and blocks until the TLS handshake completes or *timeout* elapses.
+    #
+    # - *endpoint*: Bound UDP `Endpoint` for packet I/O
+    # - *remote_address*: Peer IP address and port
+    # - *config*: Low-level `Config` (defaults to client role)
+    # - *ssl_context*: OpenSSL client or server context (`nil` for unit tests without TLS)
+    # - *timeout*: Handshake timeout when *auto_start_transport* is `true`
+    # - *auto_start_transport*: Spawn a background `TransportLoop` fiber automatically
+    # - *defer_start*: Skip starting the backend until `#start_backend` is called
+    # - *clock*: Custom monotonic `Clock` for deterministic testing
+    # - *resume_ticket*: Optional `SessionTicket` for 0-RTT resumption
+    #
+    # Raises `HandshakeTimeout` if the handshake does not complete within *timeout*.
+    #
+    # ```
+    # session = QUIC::Session.new(
+    #   endpoint: endpoint,
+    #   remote_address: Socket::IPAddress.new("127.0.0.1", 4433),
+    #   config: QUIC::Config.new(role: QUIC::Session::Role::Client),
+    #   ssl_context: ssl_context
+    # )
+    # ```
     def initialize(*, endpoint : Endpoint, remote_address : Socket::IPAddress, config : Config = Config.new, ssl_context : OpenSSL::SSL::Context? = nil, timeout : Time::Span = 30.seconds, auto_start_transport : Bool = true, defer_start : Bool = false, clock : Clock? = nil, resume_ticket : SessionTicket? = nil)
       @endpoint = endpoint
       @remote_address = remote_address
@@ -177,8 +288,15 @@ module QUIC
       end
     end
 
-    # Start the backend and optionally block for handshake
-    # Called automatically from constructor unless defer_start: true
+    # Initializes the underlying ngtcp2 connection and optionally blocks for the handshake.
+    #
+    # Called automatically from `#initialize` unless `defer_start: true` was passed.
+    # Idempotent if the backend has already been started.
+    #
+    # ```
+    # session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, defer_start: true)
+    # session.start_backend(ssl_context, auto_start_transport: false)
+    # ```
     def start_backend(ssl_context : OpenSSL::SSL::Context? = @ssl_context, auto_start_transport : Bool = true, timeout : Time::Span = 30.seconds)
       return if @started
 
@@ -237,52 +355,72 @@ module QUIC
       end
     end
 
-    # Set the handler for this session
-    # Called by Server after session creation
+    # Attaches a `SessionHandler` to this session and invokes `SessionHandler#on_session`.
+    #
+    # Called by `Server` after creating a session to wire up stream dispatch.
+    #
+    # ```
+    # session.handler = QUIC::SessionHandler.new([QUIC::LogHandler.new])
+    # ```
     def handler=(handler : SessionHandler)
       @handler = handler
       handler.on_session(self)
     end
 
-    # Returns true if the session is connected and ready for use.
+    # Returns `true` if the session is connected and ready for use.
     #
     # A session is considered connected when the TLS handshake has completed
-    # and the connection is not in the process of closing.
+    # and the connection is not closing.
+    #
+    # ```
+    # puts "Connected!" if session.connected?
+    # ```
     def connected? : Bool
       @handshake_completed && !@closing
     end
 
-    # Returns true if the session is in the process of closing.
+    # Returns `true` if the session is in the process of closing or already closed.
+    #
+    # ```
+    # break if session.closing?
+    # ```
     def closing? : Bool
       @closing
     end
 
-    # Returns true if the session has been started.
+    # Returns `true` if the underlying ngtcp2 backend has been started.
     #
-    # Used internally to track whether the backend connection has been initialized.
+    # ```
+    # puts "Backend running" if session.started?
+    # ```
     def started?
       @started
     end
 
-    # Check if the session is accepting new streams
-    # Returns false if the session is shutting down gracefully
+    # Returns `true` if the session is still accepting new streams.
+    #
+    # Returns `false` once `#shutdown_gracefully` or `#close` has been initiated.
+    #
+    # ```
+    # if session.accepting_streams?
+    #   stream = session.open_stream
+    # end
+    # ```
     def accepting_streams? : Bool
       !@shutting_down && !@closing
     end
 
-    # Initiate graceful shutdown with optional drain timeout
+    # Initiates graceful shutdown with an optional drain timeout.
     #
-    # This method allows the application to gracefully shut down the connection:
-    # 1. Stops accepting new streams
-    # 2. Yields to allow application to send GOAWAY or other shutdown frames
-    # 3. Waits for existing streams to finish or timeout to expire
-    # 4. Finally calls close() with error_code 0
+    # 1. Stops accepting new streams (`#accepting_streams?` becomes `false`)
+    # 2. Yields so the application can send protocol shutdown frames (e.g., HTTP/3 `GOAWAY`)
+    # 3. Waits for active streams to complete or until *drain_timeout* elapses
+    # 4. Closes the session with error code `0`
     #
-    # Example for HTTP/3:
     # ```
     # session.shutdown_gracefully(drain_timeout: 5.seconds) do
-    #   # Send HTTP/3 GOAWAY frame on control stream
     #   control_stream.write(goaway_frame)
+    #   control_stream.flush
     # end
     # ```
     def shutdown_gracefully(drain_timeout : Time::Span = 5.seconds, &) : Nil
@@ -303,7 +441,14 @@ module QUIC
       close(error_code: 0)
     end
 
-    # Overload without block for cases where no shutdown frames are needed
+    # Initiates graceful shutdown without sending custom shutdown frames.
+    #
+    # Stops accepting new streams, waits up to *drain_timeout* for active streams
+    # to finish, and then closes the session with error code `0`.
+    #
+    # ```
+    # session.shutdown_gracefully(drain_timeout: 5.seconds)
+    # ```
     def shutdown_gracefully(drain_timeout : Time::Span = 5.seconds) : Nil
       @shutting_down = true
       deadline = Time.instant + drain_timeout

@@ -30,25 +30,23 @@ require "openssl"
 # ```
 # require "quic"
 #
-# # Create a client
-# client = QUIC::Client.new("example.com", 4433)
+# # Connect to a QUIC server
+# client = QUIC::Client.connect("example.com", 4433)
 #
-# # Connect to the server
-# client.connect do |session|
-#   # Open a bidirectional stream
-#   stream = session.open_stream
+# # Open a bidirectional stream
+# stream = client.new_stream
 #
-#   # Send a request
-#   stream.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_slice)
-#   stream.flush
+# # Send a request
+# stream.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_slice)
+# stream.flush
 #
-#   # Read response
-#   buffer = Bytes.new(4096)
-#   bytes_read = stream.read(buffer)
-#   puts String.new(buffer[0, bytes_read])
+# # Read response
+# buffer = Bytes.new(4096)
+# bytes_read = stream.read(buffer)
+# puts String.new(buffer[0, bytes_read])
 #
-#   stream.close
-# end
+# stream.close
+# client.close
 # ```
 #
 # ## Quick Start - Server
@@ -61,22 +59,17 @@ require "openssl"
 # ssl_context.certificate_chain = "cert.pem"
 # ssl_context.private_key = "key.pem"
 #
-# # Create server
-# server = QUIC::Server.new(ssl_context)
-# server.bind("0.0.0.0", 4433)
-#
-# # Handle incoming connections
-# server.listen do |session|
-#   # Process streams for this session
-#   session.streams.each do |id, stream|
-#     # Echo data back
-#     buffer = Bytes.new(4096)
-#     while (bytes_read = stream.read(buffer)) > 0
-#       stream.write(buffer[0, bytes_read])
-#     end
-#     stream.close
+# # Create server with a stream handler block
+# server = QUIC::Server.new do |stream, _context|
+#   buffer = Bytes.new(4096)
+#   while (bytes_read = stream.read(buffer)) > 0
+#     stream.write(buffer[0, bytes_read])
 #   end
+#   stream.close
 # end
+#
+# server.bind("0.0.0.0", 4433, ssl_context)
+# server.listen
 # ```
 #
 # ## Architecture
@@ -111,6 +104,12 @@ module QUIC
   # timing mechanisms. All QUIC connections use this shared time source.
   #
   # Returns nanoseconds as `UInt64`.
+  #
+  # ```
+  # start = QUIC.now_ns
+  # # ... perform QUIC transport operations ...
+  # elapsed_ns = QUIC.now_ns - start
+  # ```
   def self.now_ns : UInt64
     (Time.instant - @@clock_reference).total_nanoseconds.to_u64
   end

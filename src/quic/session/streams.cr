@@ -46,19 +46,25 @@ module QUIC
       stream
     end
 
-    # Returns the stream with the given ID, or nil if not found.
+    # Returns the stream with the given *id*, or `nil` if not found.
     #
-    # - *id*: The stream ID to look up
+    # ```
+    # if stream = session.stream?(0_u64)
+    #   puts "Found stream #{stream.id}"
+    # end
+    # ```
     def stream?(id : UInt64) : Stream?
       @streams[id]?
     end
 
-    # Closes and removes a stream from this session.
+    # Removes the stream with *id* from this session's active stream table.
     #
-    # Used internally when a stream is closed. Applications should call
-    # `Stream#close` instead of calling this method directly.
+    # Applications should typically call `Stream#close` rather than calling
+    # this method directly.
     #
-    # - *id*: The stream ID to close
+    # ```
+    # session.close_stream(stream.id)
+    # ```
     def close_stream(id : UInt64)
       @streams.delete(id)
     end
@@ -76,6 +82,15 @@ module QUIC
       end
     end
 
+    # Callback invoked by ngtcp2 when stream data arrives from the remote peer.
+    #
+    # Lazily creates a `Stream` for remote-initiated streams, dispatches it to
+    # `#on_stream_opened` and any attached `SessionHandler`, appends *data* to
+    # the stream's read buffer, and extends stream/connection flow-control windows.
+    #
+    # ```
+    # session.on_recv_stream_data(0_i64, "hello".to_slice, fin: true)
+    # ```
     def on_recv_stream_data(stream_id : Int64, data : Bytes, fin : Bool)
       Log.debug { "Received #{data.size} bytes on stream #{stream_id}, fin=#{fin}" }
 
@@ -102,10 +117,22 @@ module QUIC
       end
     end
 
+    # Callback invoked when a stream *stream_id* is opened.
+    #
+    # ```
+    # session.on_stream_open(0_i64)
+    # ```
     def on_stream_open(stream_id : Int64)
       Log.debug { "Stream #{stream_id} opened" }
     end
 
+    # Callback invoked by ngtcp2 when a stream *stream_id* is closed.
+    #
+    # Removes the stream from `#streams` and marks its read side finished.
+    #
+    # ```
+    # session.on_stream_close(0_i64, 0_u64)
+    # ```
     def on_stream_close(stream_id : Int64, app_error_code : UInt64)
       Log.debug { "Stream #{stream_id} closed with error code #{app_error_code}" }
       if stream = @streams.delete(stream_id.to_u64)
@@ -113,6 +140,13 @@ module QUIC
       end
     end
 
+    # Callback invoked by ngtcp2 when the peer resets *stream_id* with *app_error_code*.
+    #
+    # Marks the stream's read side finished so readers observe EOF.
+    #
+    # ```
+    # session.on_stream_reset(0_i64, 0x010B_u64)
+    # ```
     def on_stream_reset(stream_id : Int64, app_error_code : UInt64)
       Log.debug { "Stream #{stream_id} reset with error code #{app_error_code}" }
       if stream = @streams[stream_id.to_u64]?
@@ -120,23 +154,47 @@ module QUIC
       end
     end
 
+    # Callback invoked by ngtcp2 when sent stream data is acknowledged by the peer.
+    #
+    # - *stream_id*: Stream identifier
+    # - *offset*: Starting byte offset of the acknowledged range
+    # - *datalen*: Length in bytes of the acknowledged range
+    #
+    # ```
+    # session.on_acked_stream_data_offset(0_i64, 0_u64, 1024_u64)
+    # ```
     def on_acked_stream_data_offset(stream_id : Int64, offset : UInt64, datalen : UInt64)
       Log.debug { "Stream #{stream_id} data acknowledged: offset=#{offset}, len=#{datalen}" }
       # For now, we don't need to do anything here since we're not tracking unacknowledged data
       # In a more sophisticated implementation, this would free buffers
     end
 
-    # Extend flow control window for a stream
+    # Extends the receive flow-control window for *stream_id* by *datalen* bytes.
+    #
+    # ```
+    # session.extend_stream_offset(stream.id.to_i64, 4096_u64)
+    # ```
     def extend_stream_offset(stream_id : Int64, datalen : UInt64)
       extend_stream_offset_internal(stream_id, datalen)
     end
 
-    # Get streams with pending data to send
+    # Returns all active streams that currently have buffered outbound data or FIN pending.
+    #
+    # ```
+    # pending = session.streams_with_pending_data
+    # puts "#{pending.size} streams ready to transmit"
+    # ```
     def streams_with_pending_data : Array(Stream)
       @streams.each_value.select(&.has_pending_data?).to_a
     end
 
-    # Send pending stream data
+    # Generates and queues QUIC packets for all streams with pending outbound data.
+    #
+    # Called automatically by `Stream#flush` and `TransportLoop#tick`.
+    #
+    # ```
+    # session.send_stream_data
+    # ```
     def send_stream_data
       send_stream_data_internal
     end
