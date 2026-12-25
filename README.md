@@ -233,7 +233,11 @@ while a single connection does not get faster:
 Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
 
-Before Crystal 1.22, compile with `-Dpreview_mt -Dexecution_context` for this.
+**Use several threads only with Crystal 1.22.1 or later.** The mutexes and timeouts
+of earlier versions have bugs
+([#17063](https://github.com/crystal-lang/crystal/pull/17063),
+[#17640](https://github.com/crystal-lang/crystal/pull/17640)) that corrupt memory
+under load.
 
 ## Limitations
 

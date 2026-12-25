@@ -234,10 +234,10 @@ describe QUIC::Stream do
         # Whoever is waiting now, waits for the reader.
         eventually { client.synchronize { !local.@writers.empty? } && server.synchronize { remote.@incoming.bytesize } >= 99_999 }
         server.synchronize { remote.@incoming.bytesize }.should be <= 100_000
-        written.get.should be <= client.config.send_buffer_size
+        written.get.should be <= client.config.send_buffer_size + 100_000
         # And goes on when there is one.
         remote.read_fully(Bytes.new(2_000_000))
-        written.get.should be > client.config.send_buffer_size
+        written.get.should be > client.config.send_buffer_size + 100_000
       end
     end
 

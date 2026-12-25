@@ -211,6 +211,7 @@ describe QUIC::Session do
           session.@config.@max_streams_bidi.times { session.open_stream? }
           waiting << in_fiber { local.read_byte.as(Outcome) }
           waiting << in_fiber { remote.write(Bytes.new(10_000_000)).as(Outcome) }
+          eventually { session.synchronize { !remote.@writers.empty? } }
           waiting << in_fiber { session.open_stream.as(Outcome) }
           waiting << in_fiber { session.drain(1.hour).as(Outcome) }
           waiting << in_fiber { session.accept_stream.as(Outcome) }

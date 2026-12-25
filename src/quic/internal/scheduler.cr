@@ -49,10 +49,14 @@ module QUIC
       end
     end
 
-    @levels = Array(Level).new(8) { Level.new }
+    @levels : Array(Level)
     # Streams with nothing left to send but their end. This needs no flow control
     # credit, not even of the connection, and next to no space.
     @ending = Deque(Stream).new
+
+    def initialize
+      @levels = Array.new(8) { Level.new }
+    end
 
     def empty? : Bool
       @ending.empty? && @levels.all?(&.empty?)
