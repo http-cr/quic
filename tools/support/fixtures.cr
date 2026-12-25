@@ -49,7 +49,10 @@ module Tools
   end
 
   # Waits until the block is true, or fails.
-  def self.wait_until(what : String, limit = 30.seconds, & : -> Bool) : Nil
+  #
+  # That a connection is over is noticed after `QUIC::Config#idle_timeout`, 30 seconds, if
+  # the last packet is lost.
+  def self.wait_until(what : String, limit = 1.minute, & : -> Bool) : Nil
     deadline = Time.instant + limit
     until yield
       abort "FAILED: #{what}" if Time.instant > deadline

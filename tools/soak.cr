@@ -76,7 +76,7 @@ class Soak
       when 0, 1 then exchange(session, PAYLOAD.size)
       when 2    then parallel(session)
       when 3
-        session.migrate
+        migrate(session)
         exchange(session, 1000)
       when 4
         session.open_stream do |stream|
@@ -102,6 +102,17 @@ class Soak
       @counts_mutex.synchronize { @counts[kind] += 1 }
     ensure
       session.close
+    end
+  end
+
+  # The packets that validate the new path can be lost too, and then the connection stays
+  # where it was.
+  private def migrate(session) : Nil
+    attempts = 0
+    loop do
+      return session.migrate
+    rescue error : QUIC::MigrationError
+      raise error if (attempts += 1) == 20
     end
   end
 
