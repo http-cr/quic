@@ -185,14 +185,13 @@ describe QUIC::Server do
     end
 
     it "have their data delivered when they return" do
-      data = random_bytes(3_000_000)
       handler = ->(session : QUIC::Session) do
-        session.open_stream(:unidirectional, &.write(data))
+        session.open_stream(:unidirectional, &.write(NOISE))
         nil
       end
       with_server(handler) do |port|
         session = Fixtures.client.connect("127.0.0.1", port)
-        session.accept_stream(LIMIT).try(&.getb_to_end).should eq data
+        receives?(session.accept_stream(LIMIT).should_not(be_nil), NOISE).should be_true
         session.wait_closed(LIMIT).graceful?.should be_true
       end
     end

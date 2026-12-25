@@ -5,7 +5,7 @@ private def exchange(session, data) : Nil
   session.open_stream do |stream|
     writer = in_fiber { stream.write(data); stream.close_write }
     stream.read_timeout = LIMIT
-    (stream.getb_to_end == data).should be_true
+    receives?(stream, data).should be_true
     receive(writer).should be_nil
   end
 end
@@ -18,7 +18,7 @@ describe "QUIC over a bad network" do
           network.loss = network.duplication = network.reordering = rate
           client = Fixtures.client
           client.connect("127.0.0.1", network.port) do |session|
-            exchange(session, random_bytes(2_000_000))
+            exchange(session, NOISE[0, 2_000_000])
             results = Array.new(20) { |index| in_fiber { exchange(session, random_bytes(20_000, index)); true } }
             results.each { |result| receive(result).should eq true }
           end

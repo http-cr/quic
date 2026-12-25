@@ -587,13 +587,12 @@ describe QUIC::Session do
     it "loses data without drain, and does not with it" do
       with_sessions do |client, server|
         stream = client.open_stream
-        data = random_bytes(3_000_000)
-        spawn { stream.write(data); stream.close }
+        spawn { stream.write(NOISE); stream.close }
         remote = server.accept_stream(LIMIT).should_not be_nil
-        reader = in_fiber { remote.getb_to_end }
+        reader = in_fiber { receives?(remote, NOISE) }
         eventually { stream.closed? }
         client.close(drain: LIMIT)
-        receive(reader).should eq data
+        receive(reader).should eq true
       end
     end
 

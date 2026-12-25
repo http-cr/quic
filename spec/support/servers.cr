@@ -101,3 +101,29 @@ end
 def random_bytes(size : Int, seed = 1) : Bytes
   Random.new(seed).random_bytes(size)
 end
+
+# The garbage collector can get stuck when it has to find several megabytes in one
+# piece after there were thousands of fibers. So specs allocate them here, before
+# they start.
+ZEROS = Bytes.new(10_000_000)
+NOISE = random_bytes(3_000_000)
+
+# Reads *io* to the end, and returns whether it has exactly *data*. Needs little memory.
+def receives?(io : IO, data : Bytes) : Bool
+  buffer = Bytes.new(16_384)
+  while (size = io.read(buffer)) > 0
+    return false unless size <= data.size && buffer[0, size] == data[0, size]
+    data += size
+  end
+  data.empty?
+end
+
+# Reads *io* to the end, and returns how much there was.
+def count_bytes(io : IO) : Int64
+  buffer = Bytes.new(16_384)
+  total = 0_i64
+  while (size = io.read(buffer)) > 0
+    total += size
+  end
+  total
+end

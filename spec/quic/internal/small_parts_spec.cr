@@ -15,12 +15,16 @@ describe QUIC::Inbox do
     it "loses nothing when several threads use it" do
       link = QUIC::Link.bind(Socket::IPAddress.new("127.0.0.1", 0), 65_536)
       packet = QUIC::Inbox::Packet.new(Bytes[1], link, link.local_address)
-      inbox = QUIC::Inbox.new(Int32::MAX)
+      inbox = QUIC::Inbox.new(1000)
       threads = Fiber::ExecutionContext::Parallel.new("inbox", 4)
       done = WaitGroup.new(4)
       4.times do
         threads.spawn do
-          50_000.times { inbox.push(packet) }
+          50_000.times do
+            until inbox.push(packet)
+              Fiber.yield
+            end
+          end
         ensure
           done.done
         end

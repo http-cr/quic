@@ -109,8 +109,8 @@ describe "QUIC flow control" do
       pairs = Array.new(3) { stream_pair(client, server) }
       remotes = pairs.map(&.last)
       pairs.each do |local, remote|
-        spawn { local.write(Bytes.new(3_000_000)); local.close_write }
-        spawn { IO.copy(remote, IO::Memory.new) }
+        spawn { local.write(ZEROS[0, 3_000_000]); local.close_write }
+        spawn { count_bytes(remote) }
       end
       largest = 0_i64
       eventually do

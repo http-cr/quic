@@ -1,12 +1,12 @@
 require "../spec_helper"
 
-private CHUNK = random_bytes(1_000_000)
+private CHUNK = random_bytes(100_000)
 
 # Writes 100 MB that differ in every chunk, and returns their digest.
 private def send_much(stream) : Bytes
   digest = Digest::SHA256.new
   chunk = CHUNK.dup
-  100.times do |index|
+  1000.times do |index|
     chunk[index] ^= 0xff
     digest.update(chunk)
     stream.write(chunk)
@@ -124,10 +124,10 @@ describe "QUIC with a lot to do" do
         with_sessions do |client, server|
           stream, remote = stream_pair(client, server)
           spawn do
-            20.times { stream.write(CHUNK) }
+            200.times { stream.write(CHUNK) }
             stream.close_write
           end
-          received = in_fiber { IO.copy(remote, IO::Memory.new(20_000_000)) }
+          received = in_fiber { count_bytes(remote) }
           before = 0_u64
           largest = 0_u64
           loop do

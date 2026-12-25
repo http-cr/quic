@@ -74,7 +74,7 @@ describe QUIC::Stream do
         remote.read_char.should eq 'x'
 
         local.write_timeout = 1.millisecond
-        expect_raises(IO::TimeoutError) { local.write(Bytes.new(10_000_000)) }
+        expect_raises(IO::TimeoutError) { local.write(ZEROS) }
       end
     end
 
@@ -93,7 +93,7 @@ describe QUIC::Stream do
       with_sessions do |client, server|
         local, _ = stream_pair(client, server)
         reader = in_fiber { local.read_byte }
-        writer = in_fiber { local.write(Bytes.new(10_000_000)) }
+        writer = in_fiber { local.write(ZEROS) }
         eventually { client.synchronize { !local.@readers.empty? && !local.@writers.empty? } }
         local.close
         receive(reader).should be_a(IO::Error)
@@ -187,7 +187,7 @@ describe QUIC::Stream do
     it "tells a writer that the peer does not want more" do
       with_sessions do |client, server|
         local, remote = stream_pair(client, server)
-        writer = in_fiber { local.write(Bytes.new(10_000_000)) }
+        writer = in_fiber { local.write(ZEROS) }
         remote.stop_sending(77)
         error = receive(writer).should be_a(QUIC::StopSending)
         error.code.should eq 77
@@ -202,7 +202,7 @@ describe QUIC::Stream do
     it "asks the peer to stop when a stream is closed that was not read" do
       with_sessions do |client, server|
         local, remote = stream_pair(client, server)
-        writer = in_fiber { local.write(Bytes.new(10_000_000)) }
+        writer = in_fiber { local.write(ZEROS) }
         remote.close
         receive(writer).should be_a(QUIC::StopSending)
         local.stop_code.should eq 0
@@ -283,7 +283,7 @@ describe QUIC::Stream do
         server.synchronize { remote.@incoming.bytesize }.should be <= 100_000
         written.get.should be <= client.config.send_buffer_size + 100_000
         # And goes on when there is one.
-        remote.read_fully(Bytes.new(2_000_000))
+        remote.skip(2_000_000)
         written.get.should be > client.config.send_buffer_size + 100_000
       end
     end
@@ -292,7 +292,7 @@ describe QUIC::Stream do
       with_sessions(server_config: limited_config(stream_window: 50_000)) do |client, server|
         local, _ = stream_pair(client, server)
         local.write_timeout = 50.milliseconds
-        expect_raises(IO::TimeoutError) { local.write(Bytes.new(1_000_000)) }
+        expect_raises(IO::TimeoutError) { local.write(ZEROS[0, 1_000_000]) }
         local.bytes_written.should eq 50_000 + client.config.send_buffer_size
       end
     end
@@ -302,8 +302,8 @@ describe QUIC::Stream do
         stuck, _ = stream_pair(client, server)
         spawn { stuck.write(Bytes.new(100_000)) rescue nil }
         local, remote = stream_pair(client, server)
-        spawn { local.write(Bytes.new(1_000_000)) }
-        remote.read_fully(Bytes.new(1_000_000))
+        spawn { local.write(ZEROS[0, 1_000_000]) }
+        remote.skip(1_000_000)
       end
     end
 
