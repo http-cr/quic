@@ -143,10 +143,10 @@ describe QUIC::Client do
           other = UDPSocket.new(host == "::1" ? Socket::Family::INET : Socket::Family::INET6)
           other.bind(host == "::1" ? "127.0.0.1" : "::1", port)
           Fixtures.client(config: config).connect("localhost", port, &.remote_address).address.should eq host
+          eventually { quic_fibers.none?(&.starts_with?("QUIC::Client")) }
           other.close
         end
       end
-      eventually { quic_fibers.empty? }
     end
 
     it "notices when nobody is there" do

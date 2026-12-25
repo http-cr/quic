@@ -18,6 +18,7 @@ class Network
 
   @front : UDPSocket
   @clients = {} of Socket::IPAddress => UDPSocket
+  @clients_mutex = Mutex.new
 
   # Where packets of clients go that were not heard of before, or after `#rebind`.
   property server_port : Int32
@@ -27,9 +28,9 @@ class Network
     @front = bind(address)
     @port = @front.local_address.port
     spawn(name: "Network") do
-      forward(@front) do |data, address|
-        next if (only = @only_client) && only != address
-        socket = @clients[address] ||= connect(address)
+      forward(@front) do |data, client|
+        next if (only = @only_client) && only != client
+        socket = @clients_mutex.synchronize { @clients[client] ||= connect(client) }
         pass(true, data) { |packet| socket.send(packet) }
       end
     end
@@ -46,14 +47,15 @@ class Network
 
   # Gives all clients another port, as seen by the server.
   def rebind : Nil
-    old = @clients.values
-    @clients.clear
-    old.each(&.close)
+    @clients_mutex.synchronize do
+      @clients.each_value(&.close)
+      @clients.clear
+    end
   end
 
   def close : Nil
     @front.close
-    @clients.each_value(&.close)
+    rebind
   end
 
   # Where clients connect to.

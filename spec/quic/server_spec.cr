@@ -473,9 +473,12 @@ describe QUIC::Server do
           stream.read_char.should eq 'x'
           network.server_port = other_port
           network.rebind
-          stream << "more than the reset that this gets as an answer"
           stream.read_timeout = LIMIT
-          error = expect_raises(QUIC::ConnectionError, "The peer reset the connection") { stream.read_char }
+          error = expect_raises(QUIC::ConnectionError, "The peer reset the connection") do
+            # Fails if a late acknowledgement was answered already.
+            stream << "more than the reset that this gets as an answer"
+            stream.read_char
+          end
           error.reason.kind.stateless_reset?.should be_true
         end
       end

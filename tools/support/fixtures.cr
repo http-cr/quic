@@ -33,9 +33,12 @@ module Tools
     `ps -o rss= -p #{Process.pid}`.strip.to_i64 * 1024
   end
 
-  # How many file descriptors are open.
-  def self.descriptors : Int32
-    Dir.children("/dev/fd").size
+  # How many sockets are open. These are the only file descriptors of this shard;
+  # others belong to the runtime and the system, which open some when they need them.
+  def self.sockets : Int32
+    Dir.children("/dev/fd").count do |name|
+      LibC.fstat(name.to_i, out stat) == 0 && stat.st_mode & LibC::S_IFMT == LibC::S_IFSOCK
+    end
   end
 
   # The fibers of sessions, clients and servers.

@@ -43,7 +43,7 @@ describe QUIC::Session do
 
         opener = in_fiber { client.open_stream }
         # Closing one side is not enough.
-        pairs[0][0].close
+        pairs[0][0].close_write
         pairs[0][1].gets_to_end
         client.open_stream?.should be_nil
         pairs[0][1].close
@@ -261,7 +261,9 @@ describe QUIC::Session do
 
     it "frees the memory of ngtcp2 and OpenSSL at once" do
       with_sessions do |client, server|
-        connections = {client, server}.map { |session| session.synchronize { session.@connection }.should_not be_nil }
+        connections = {client, server}.map do |session|
+          session.synchronize { session.@connection }.should_not be_nil
+        end
         client.close
         connections[0].destroyed?.should be_true
         server.wait_closed(LIMIT)

@@ -1,6 +1,6 @@
 # Opens, uses and closes thousands of connections, while somebody floods the server
-# with garbage, and fails if data is damaged, or memory, fibers or file descriptors
-# are not returned:
+# with garbage, and fails if data is damaged, or memory, fibers or sockets are
+# not returned:
 #
 #     soak [CONNECTIONS [THREADS [CONCURRENCY]]]
 #
@@ -187,17 +187,15 @@ end
 Log.setup(:none)
 Tools.use_threads(threads)
 soak = Soak.new
-# The first process that is started costs a file descriptor for good.
-Tools.resident
 # Fills caches, and lets the pools of fiber stacks grow.
 soak.run(connections // 4, concurrency)
 native, collected = Tools.memory
-resident, descriptors = Tools.resident, Tools.descriptors
+resident, sockets = Tools.resident, Tools.sockets
 start = Time.instant
 soak.run(connections, concurrency)
 elapsed = Time.instant - start
 native_after, collected_after = Tools.memory
-resident_after, descriptors_after = Tools.resident, Tools.descriptors
+resident_after, sockets_after = Tools.resident, Tools.sockets
 
 native_growth = (native_after - native) // connections
 collected_growth = (collected_after - collected) // connections
@@ -205,10 +203,10 @@ puts "#{connections} connections, #{concurrency} at a time in #{threads} threads
 puts "uses of each kind: #{soak.counts.join(", ")}"
 puts "growth per connection: #{native_growth} bytes of C heap, #{collected_growth} bytes of garbage collected heap"
 puts "resident memory: #{resident // 1_000_000} MB before, #{resident_after // 1_000_000} MB after"
-puts "file descriptors: #{descriptors} before, #{descriptors_after} after"
+puts "sockets: #{sockets} before, #{sockets_after} after"
 
 abort "FAILED: some uses never happened" if soak.counts.any?(&.zero?)
-abort "FAILED: file descriptors are left open" if descriptors_after > descriptors
+abort "FAILED: sockets are left open" if sockets_after > sockets
 # A leaked connection is more than 50 KB of C heap and 5 KB of garbage collected
 # heap. The latter also has pools of packet buffers, whose size varies.
 abort "FAILED: memory grows" if native_growth > 1000 || collected_growth > 1000 + 5_000_000 // connections

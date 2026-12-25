@@ -13,3 +13,18 @@ Log.setup(:none)
     Fiber::ExecutionContext.default.as(Fiber::ExecutionContext::Parallel).resize(threads)
   end
 {% end %}
+
+# An example that waits for something that never happens fails instead of hanging.
+Spec.around_each do |example|
+  finished = Channel(Nil).new
+  spawn(name: "Watchdog") do
+    select
+    when finished.receive?
+    when timeout(2.minutes)
+      abort "\n#{example.example.file}:#{example.example.line} does not end: #{example.example.description}"
+    end
+  end
+  example.run
+ensure
+  finished.try(&.close)
+end
