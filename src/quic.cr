@@ -1,3 +1,7 @@
+{% if compare_versions(Crystal::VERSION, "1.22.1") < 0 %}
+  {% raise "quic requires Crystal 1.22.1 or later, because of bugs in mutexes and timeouts of earlier ones" %}
+{% end %}
+
 require "log"
 require "socket"
 require "openssl"
