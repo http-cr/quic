@@ -146,6 +146,8 @@ describe QUIC::Session do
         local, _ = stream_pair(client, server)
         local.write(Bytes.new(20_000))
         10_u8.times do |index|
+          # Otherwise the next acknowledgement would wake the session anyway.
+          eventually { client.stats.try(&.bytes_in_flight) == 0 }
           client.send_datagram(Bytes[index])
           server.receive_datagram(LIMIT).should eq Bytes[index]
         end

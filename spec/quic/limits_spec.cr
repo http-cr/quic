@@ -27,6 +27,23 @@ private def receive_much(stream) : Bytes
   digest.final
 end
 
+# Runs the block, and all fibers it starts, in a single thread.
+private def in_one_thread(&block : -> T) : T forall T
+  job = block
+  {% if Fiber.has_constant?(:ExecutionContext) && Fiber::ExecutionContext.has_constant?(:Concurrent) %}
+    result = Channel(T | Exception).new(1)
+    Fiber::ExecutionContext::Concurrent.new("one thread").spawn do
+      result.send(job.call)
+    rescue error
+      result.send(error)
+    end
+    value = receive(result)
+    value.is_a?(Exception) ? raise(value) : value
+  {% else %}
+    job.call
+  {% end %}
+end
+
 describe "QUIC with a lot to do" do
   it "transfers 100 MB in both directions at the same time" do
     with_sessions do |client, server|
@@ -96,6 +113,40 @@ describe "QUIC with a lot to do" do
       eventually { server.sessions.empty? }
     end
   end
+
+  # Only observable if both fibers share a thread, which nothing guarantees with
+  # the old scheduler of -Dpreview_mt.
+  {% if !flag?(:preview_mt) || flag?(:execution_context) %}
+    it "lets other fibers have their turn after every burst of packets" do
+      packets = in_one_thread do
+        with_sessions do |client, server|
+          stream, remote = stream_pair(client, server)
+          spawn do
+            20.times { stream.write(CHUNK) }
+            stream.close_write
+          end
+          received = in_fiber { IO.copy(remote, IO::Memory.new(20_000_000)) }
+          before = 0_u64
+          largest = 0_u64
+          loop do
+            now = client.stats.should_not(be_nil).packets_sent
+            largest = Math.max(largest, now - before) if before > 0
+            before = now
+            select
+            when size = received.receive
+              size.should eq 20_000_000
+              break
+            else
+              Fiber.yield
+            end
+          end
+          largest
+        end
+      end
+      packets.should be > 0
+      packets.should be <= QUIC::PacketBatch::QUANTUM // 1200 + 1
+    end
+  {% end %}
 
   it "serves clients that use no connection ID, like browsers" do
     with_server(ECHO) do |port, server|
