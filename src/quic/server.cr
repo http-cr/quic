@@ -8,12 +8,8 @@ module QUIC
   #
   # server = QUIC::Server.new(context)
   # server.handle("echo") do |session|
-  #   while stream = session.accept_stream
-  #     spawn do
-  #       IO.copy(stream, stream)
-  #     ensure
-  #       stream.close
-  #     end
+  #   session.handle_streams do |stream|
+  #     IO.copy(stream, stream)
   #   end
   # end
   #

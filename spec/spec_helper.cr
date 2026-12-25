@@ -1,5 +1,6 @@
 require "spec"
 require "digest/sha256"
+require "log/spec"
 require "wait_group"
 require "../src/quic"
 require "./support/*"

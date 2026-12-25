@@ -15,18 +15,19 @@ module QUIC
 
     # Queues a datagram, which may arrive or not, and in any order (RFC 9221).
     # Waits while `Config#datagram_send_queue` others were not sent yet, but not
-    # longer than *timeout*, after which it raises `IO::TimeoutError`. A peer that
-    # acknowledges nothing can make it wait as long as the connection lasts.
+    # longer than *timeout*, after which it raises `IO::TimeoutError`, or until *cancel*
+    # is closed, when it raises `Cancelled`. A peer that acknowledges nothing can make it
+    # wait as long as the connection lasts.
     #
     # Raises `DatagramError` if *data* is larger than `#max_datagram_size` or the
     # peer does not support datagrams, and `ConnectionError` if the connection is
     # over. A datagram that is queued is dropped if it turns out to be too large
     # when its turn comes, because the path changed.
-    def send_datagram(data : Bytes, *, timeout : Time::Span? = nil) : Nil
+    def send_datagram(data : Bytes, *, timeout : Time::Span? = nil, cancel : Channel(Nil)? = nil) : Nil
       deadline = deadline(timeout)
       synchronize do
         until queue_datagram(data)
-          wait(@datagram_senders, deadline) || raise IO::TimeoutError.new("Too many datagrams are waiting to be sent")
+          wait(@datagram_senders, deadline, cancel) || raise IO::TimeoutError.new("Too many datagrams are waiting to be sent")
         end
       end
       wake

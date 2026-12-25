@@ -49,6 +49,9 @@ module QUIC
     @peer_transport_params : TransportParams?
     @version : UInt32?
     @resumed = false
+    # When the last genuine packet of the peer was read, and how many there were.
+    @heard_at = Time.instant
+    @packets_heard = 0_u64
     @path : Ngtcp2::Path
     @stats : Stats?
 
@@ -120,6 +123,19 @@ module QUIC
       synchronize { @connection.try(&.stats) || @stats }
     end
 
+    # Whether the peer has probably disappeared: nothing was heard of it since *instant*,
+    # although it should have been after so long. Use this after waiting in vain for an
+    # answer to something that was sent at *instant*, to decide whether to keep the
+    # connection. If nobody asks, `Config#idle_timeout` ends it some time.
+    def silent_since?(instant : Time::Instant) : Bool
+      synchronize do
+        next true unless connection = connection?
+        # A peer that lives acknowledges what it gets, and probes are sent more than
+        # once meanwhile (RFC 9002 section 6.2).
+        @heard_at <= instant && Time.instant - instant > connection.pto * 3
+      end
+    end
+
     # Switches to new encryption keys. This happens by itself often enough, so
     # there is hardly a reason to call it. Raises `Error` if the last time was too
     # recent, or the peer has not used the keys of the last time yet.
@@ -160,11 +176,14 @@ module QUIC
 
     # :nodoc:
     #
-    # Waits until *waiters* are woken. Returns false after *deadline*.
-    def wait(waiters : Waiters, deadline : Time::Instant? = nil) : Bool
-      return waiters.wait(@mutex) unless deadline
+    # Waits until *waiters* are woken. Returns false after *deadline*. Raises `Cancelled`
+    # when *cancel* is closed.
+    def wait(waiters : Waiters, deadline : Time::Instant? = nil, cancel : Channel(Nil)? = nil) : Bool
+      raise Cancelled.new if cancel.try(&.closed?)
+      return waiters.wait(@mutex, nil, cancel) || raise Cancelled.new unless deadline
       remaining = deadline - Time.instant
-      remaining.positive? && waiters.wait(@mutex, remaining)
+      return false unless remaining.positive?
+      waiters.wait(@mutex, remaining, cancel) || (cancel.try(&.closed?) ? raise Cancelled.new : false)
     end
 
     # :nodoc:

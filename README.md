@@ -43,15 +43,9 @@ context.private_key = "server.key"
 
 server = QUIC::Server.new(context)
 server.handle("shout") do |session|
-  # Until the connection is over.
-  while stream = session.accept_stream
-    spawn do
-      stream << stream.gets_to_end.upcase
-    rescue error : IO::Error
-      # The client went away, or reset the stream.
-    ensure
-      stream.close
-    end
+  # Each stream in a fiber of its own, until the connection is over.
+  session.handle_streams do |stream|
+    stream << stream.gets_to_end.upcase
   end
 end
 address = server.bind("localhost", 0)
@@ -103,6 +97,23 @@ rescue error : QUIC::ConnectionError
 end
 ```
 
+The other side gets the streams from `Session#accept_stream`, one by one.
+`#handle_streams`, as in the program above, runs a block in a fiber for each. `#each_stream`
+does not start fibers; it is for streams that have to be handled in order:
+
+```crystal
+def log(session : QUIC::Session, output : IO) : Nil
+  session.each_stream do |stream|
+    IO.copy(stream, output)
+    stream.close
+  end
+end
+```
+
+Better do not write such a loop yourself. A fiber started in
+`while stream = session.accept_stream` uses the variable `stream` of the loop, which has
+the next stream already when the fiber begins.
+
 A reset never looks like the end of the stream. `QUIC::StreamKind::Unidirectional`
 streams go one way only.
 
@@ -120,7 +131,9 @@ end
 ```
 
 Writing waits as long as the connection lasts if the peer does not take the data,
-unless there is a `#write_timeout`. `Session#send_datagram` has a timeout, too.
+unless there is a `#write_timeout`. `Session#open_stream` and `#send_datagram` have a
+timeout, too, and can be cancelled from another fiber by closing the channel passed as
+`cancel`.
 
 A handler that works on an answer for a while can learn meanwhile that the peer has
 given up. `#wait_closed` returns when the stream is over in both directions, and raises
@@ -301,6 +314,10 @@ sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
 ```
 
 ## Concurrency
+
+A connection that is shared by many tasks may be of no use any more although nobody
+has noticed, because the peer was restarted, for example. After waiting in vain,
+`Session#silent_since?` tells whether that is so.
 
 To save fibers, a single one can wait for new streams, datagrams, and data of some
 streams, with `Session#next_arrival`.

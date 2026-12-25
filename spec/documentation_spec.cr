@@ -31,7 +31,68 @@ private module Documentation
   end
 end
 
+# All examples, the program in the README first.
+private def examples : Array(String)
+  examples = Documentation.blocks(File.read(Documentation::ROOT / "README.md"))
+  Dir.glob(Documentation::ROOT / "src" / "**" / "*.cr") do |file|
+    examples.concat(Documentation.comment_blocks(File.read(file)))
+  end
+  examples
+end
+
 describe "documentation" do
+  it "has no loops whose variable is shared by the fibers that they start" do
+    examples.each do |example|
+      example.should_not match /^( *)while \w+ = [^\n]*\n(?:\1 +[^\n]*\n)*?\1 +[^\n]*\bspawn\b/m
+    end
+  end
+
+  it "has servers that keep streams apart that come at the same time" do
+    servers = examples.compact_map do |example|
+      next unless protocol = example.match(/\.handle\("(echo|shout)"\)/)
+      # Without binding it.
+      {protocol[1], example.lines.take_while { |line| !line.matches?(/\bserver\.(bind|listen)\b/) }.join('\n')}
+    end
+    servers.size.should eq 3
+
+    program = String.build do |io|
+      io.puts %(require "quic"
+        def check(server, protocol) : Nil
+          server.add_host("localhost", OpenSSL::SSL::Context::Server.new.tap do |context|
+            context.certificate_chain = "server.crt"
+            context.private_key = "server.key"
+          end)
+          port = server.bind("localhost", 0).port
+          spawn { server.listen }
+          right = Atomic(Int32).new(0)
+          QUIC::Client.new(alpn: {protocol}).connect("localhost", port) do |session|
+            WaitGroup.wait do |group|
+              100.times do |index|
+                group.spawn do
+                  session.open_stream do |stream|
+                    stream.read_timeout = 10.seconds
+                    stream << "stream " << index
+                    stream.close_write
+                    right.add(1) if stream.gets_to_end.downcase == "stream \#{index}"
+                  end
+                rescue error : IO::Error
+                  puts error.message
+                end
+              end
+            end
+          end
+          server.close
+          puts right.get
+        end)
+      servers.each_with_index do |(protocol, code), index|
+        code = code.lchop("require \"quic\"")
+        io.puts "def server#{index}\n#{code}\nserver\nend\ncheck(server#{index}, #{protocol.inspect})"
+      end
+    end
+    _, output = Documentation.run(program)
+    output.should eq "100\n" * servers.size
+  end
+
   it "has a program in the README that works" do
     readme = File.read(Documentation::ROOT / "README.md")
     program = Documentation.blocks(readme).first
@@ -41,10 +102,7 @@ describe "documentation" do
   end
 
   it "has examples that work" do
-    examples = Documentation.blocks(File.read(Documentation::ROOT / "README.md")).skip(1)
-    Dir.glob(Documentation::ROOT / "src" / "**" / "*.cr") do |file|
-      examples.concat(Documentation.comment_blocks(File.read(file)))
-    end
+    examples = examples().skip(1)
     examples.size.should be > 10
 
     program = String.build do |io|
@@ -59,10 +117,7 @@ describe "documentation" do
         CONTEXT.private_key = "server.key"
         SERVER = QUIC::Server.new(CONTEXT)
         SERVER.handle("echo") do |session|
-          while stream = session.accept_stream
-            stream << stream.gets_to_end
-            stream.close
-          end
+          session.handle_streams { |stream| stream << stream.gets_to_end }
         end
         PORT = SERVER.bind("localhost", 0).port
         spawn { SERVER.listen })

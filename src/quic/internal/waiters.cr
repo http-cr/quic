@@ -13,21 +13,15 @@ module QUIC
     end
 
     # Unlocks *mutex*, waits for `#wake`, and locks it again. Returns false if
-    # *timeout* was over first. Check the condition again in any case.
-    def wait(mutex : Sync::Mutex, timeout : Time::Span? = nil) : Bool
+    # *timeout* was over or *cancel* was closed first. Check the condition again in any
+    # case.
+    def wait(mutex : Sync::Mutex, timeout : Time::Span? = nil, cancel : Channel(Nil)? = nil) : Bool
       channel = @spare || Channel(Nil).new(1)
       @spare = nil
       @waiting << channel
       mutex.unlock
       begin
-        if timeout
-          select
-          when channel.receive
-          when timeout(timeout)
-          end
-        else
-          channel.receive
-        end
+        block(channel, timeout, cancel)
       ensure
         mutex.lock
       end
@@ -37,8 +31,30 @@ module QUIC
       false
     end
 
+    private def block(channel, timeout, cancel) : Nil
+      if timeout && cancel
+        select
+        when channel.receive
+        when cancel.receive?
+        when timeout(timeout)
+        end
+      elsif timeout
+        select
+        when channel.receive
+        when timeout(timeout)
+        end
+      elsif cancel
+        select
+        when channel.receive
+        when cancel.receive?
+        end
+      else
+        channel.receive
+      end
+    end
+
     private def woken(channel) : Bool
-      # The value is still there if the timeout and the wakeup came together.
+      # The value is still there if something else came together with the wakeup.
       select
       when channel.receive
       else

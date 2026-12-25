@@ -115,6 +115,7 @@ module QUIC
         connection.read_packet(path, packet.data)
         @heard_of_peer = true
       end
+      note_life(connection) unless @packets.empty?
       if (expiry = connection.expiry) && expiry <= (now = Ngtcp2.timestamp)
         @quiet = false
         connection.handle_expiry(now)
@@ -125,6 +126,15 @@ module QUIC
       end
     ensure
       @packets.clear
+    end
+
+    # Anybody can send packets that say nothing, like a server that took the place of the
+    # peer. Only those that could be decrypted count.
+    private def note_life(connection) : Nil
+      received = connection.stats.packets_received
+      return if received == @packets_heard
+      @packets_heard = received
+      @heard_at = Time.instant
     end
 
     # Lets the application decide about the certificate of the peer. Nothing was

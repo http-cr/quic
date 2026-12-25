@@ -30,7 +30,134 @@ describe QUIC::Session do
     end
   end
 
+  describe "#each_stream" do
+    it "gives each block a stream of its own, also if it starts a fiber, until the connection is over" do
+      with_sessions do |client, server|
+        ids = Channel(Int64).new(50)
+        done = in_fiber do
+          server.each_stream { |stream| spawn { ids.send(stream.id) } }
+        end
+        opened = Array.new(50) { client.open_stream(&.id) }
+        Array.new(50) { receive(ids) }.sort!.should eq opened.sort
+        client.close
+        receive(done).should be_nil
+      end
+    end
+  end
+
+  describe "#handle_streams" do
+    it "handles all streams at the same time, and closes them" do
+      with_sessions do |client, server|
+        gate = Channel(Nil).new
+        handled = Channel(QUIC::Stream).new(50)
+        done = in_fiber do
+          server.handle_streams do |stream|
+            text = stream.gets_to_end
+            handled.send(stream)
+            gate.receive?
+            stream << text
+          end
+        end
+        streams = Array.new(50) { |index| client.open_stream.tap { |stream| stream << index; stream.close_write } }
+        remotes = Array.new(50) { receive(handled) }
+        gate.close
+        streams.each_with_index do |stream, index|
+          stream.read_timeout = LIMIT
+          stream.gets_to_end.should eq index.to_s
+        end
+        eventually { remotes.all?(&.closed?) }
+        client.close
+        receive(done).should be_nil
+      end
+    end
+
+    it "resets the stream if the block raises, and goes on" do
+      with_sessions do |client, server|
+        spawn do
+          server.handle_streams(error_code: 7) do |stream|
+            raise(stream.gets_to_end == "io" ? IO::Error.new("oops") : ArgumentError.new("oops"))
+          end
+        end
+        Log.capture("quic", :error) do |logs|
+          {"io", "argument"}.each do |text|
+            stream = client.open_stream
+            stream.read_timeout = LIMIT
+            stream << text
+            stream.close_write
+            expect_raises(QUIC::StreamReset) { stream.gets_to_end }.code.should eq 7
+          end
+          # Only once: peers can cause the other one.
+          logs.next(:error, /Unhandled exception/)
+          logs.empty
+        end
+      end
+    end
+
+    it "returns only when all blocks have returned" do
+      with_sessions do |client, server|
+        started, gate = Channel(Nil).new, Channel(Nil).new
+        done = in_fiber do
+          server.handle_streams do |_|
+            started.close
+            gate.receive?
+          end
+        end
+        client.open_stream.close
+        started.receive?
+        client.close
+        server.wait_closed(LIMIT)
+        select
+        when done.receive then fail "It has returned"
+        when timeout(20.milliseconds)
+        end
+        gate.close
+        receive(done).should be_nil
+      end
+    end
+  end
+
+  describe "#silent_since?" do
+    it "tells whether the peer has not answered for too long" do
+      with_server(ECHO) do |port|
+        network = Network.new(port)
+        session = Fixtures.client.connect("127.0.0.1", network.port)
+        network.drop = ->(_from_client : Bool, _data : Bytes) { true }
+        sent = Time.instant
+        session.open_stream << "x"
+        session.silent_since?(sent).should be_false
+        eventually { session.silent_since?(sent) }
+        # Packets that are not from the peer are no sign of life.
+        session.deliver(Bytes.new(50, 0x40_u8), session.@endpoint.as(QUIC::ClientEndpoint).@links[0], session.remote_address)
+        eventually { (session.stats.try(&.packets_discarded) || 0) > 0 }
+        session.silent_since?(sent).should be_true
+        network.drop = ->(_from_client : Bool, _data : Bytes) { false }
+        eventually { !session.silent_since?(sent) }
+        session.close
+        session.silent_since?(Time.instant).should be_true
+        network.close
+      end
+    end
+  end
+
   describe "#open_stream" do
+    it "gives up when it is cancelled" do
+      config = QUIC::Config.new
+      config.max_streams_bidi = 0
+      with_sessions(server_config: config) do |client, _|
+        {nil, LIMIT}.each do |timeout|
+          cancel = Channel(Nil).new
+          opener = in_fiber { client.open_stream(timeout: timeout, cancel: cancel) }
+          eventually { client.synchronize { !client.@openers.empty? } }
+          cancel.close
+          receive(opener).should be_a(QUIC::Cancelled)
+          client.synchronize { client.@openers.empty? }.should be_true
+          expect_raises(QUIC::Cancelled) { client.open_stream(timeout: timeout, cancel: cancel) }
+        end
+        expect_raises(IO::TimeoutError) { client.open_stream(timeout: 1.millisecond, cancel: Channel(Nil).new) }
+        client.closed?.should be_false
+      end
+    end
+
     it "waits while the limit is reached, and goes on when streams are closed" do
       config = QUIC::Config.new
       config.max_streams_bidi = 2
@@ -75,6 +202,29 @@ describe QUIC::Session do
         end
         client.open_stream?(:unidirectional).should be_nil
         server.accept_stream(LIMIT).should_not be_nil
+        client.open_stream(:unidirectional, timeout: LIMIT).close
+      end
+    end
+
+    it "does not count streams as closed that are held, until they are released or closed" do
+      config = QUIC::Config.new
+      config.max_streams_uni = 2
+      with_sessions(server_config: config) do |client, server|
+        {->(stream : QUIC::Stream) { stream.release }, ->(stream : QUIC::Stream) { stream.close }}.each do |finish|
+          remotes = Array.new(2) do
+            client.open_stream(:unidirectional, timeout: LIMIT, &.<<("x"))
+            remote = server.accept_stream(LIMIT).should_not be_nil
+            remote.hold
+            remote.gets_to_end.should eq "x"
+            remote
+          end
+          eventually { remotes.all?(&.@over) }
+          remotes.none?(&.finished?).should be_true
+          3.times { stream_pair(client, server).each(&.close) }
+          client.open_stream?(:unidirectional).should be_nil
+          remotes.each { |remote| finish.call(remote) }
+          remotes.all?(&.finished?).should be_true
+        end
         client.open_stream(:unidirectional, timeout: LIMIT).close
       end
     end
@@ -185,6 +335,22 @@ describe QUIC::Session do
       with_sessions do |client, server|
         client.send_datagram(Bytes.empty)
         server.receive_datagram(LIMIT).should eq Bytes.empty
+      end
+    end
+
+    it "gives up when it is cancelled" do
+      with_server(ECHO) do |port|
+        network = Network.new(port)
+        session = Fixtures.client.connect("127.0.0.1", network.port)
+        network.drop = ->(_from_client : Bool, _data : Bytes) { true }
+        cancel = Channel(Nil).new
+        sender = in_fiber { loop { session.send_datagram(Bytes.new(1000), cancel: cancel) } }
+        eventually { session.synchronize { !session.@datagram_senders.empty? } }
+        cancel.close
+        receive(sender).should be_a(QUIC::Cancelled)
+        session.closed?.should be_false
+        network.close
+        session.close
       end
     end
 

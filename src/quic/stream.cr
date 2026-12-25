@@ -100,6 +100,8 @@ module QUIC
     # Whether the peer waits for this stream to end to open another.
     @counted : Bool
     @accepted : Bool
+    # Whether it waits for `#release`, too.
+    @held = false
     # Whether the server rejected the early data that the stream was.
     @rejected = false
 
@@ -160,6 +162,32 @@ module QUIC
     # The code with which the peer asked this side to stop sending, if it did.
     def stop_code : UInt64?
       @session.synchronize { @stop_code }
+    end
+
+    # Whether nothing is left to do: the stream is over in both directions, all data was
+    # read, and `#hold` is not in effect. Closing or resetting it has no effect any more,
+    # so whoever keeps a list of streams can forget it.
+    def finished? : Bool
+      @session.synchronize { @over && @incoming.empty? && !@held }
+    end
+
+    # Makes the stream count against the limit of the peer until `#release` or `#close`,
+    # even if it is over before.
+    #
+    # This is for those who accept a stream, look at its beginning, and queue it for
+    # somebody else. Otherwise the peer could open another stream for each that is over in
+    # the queue, which would grow without limit. Call it before reading anything.
+    def hold : Nil
+      @session.synchronize { @held = true unless @closed }
+    end
+
+    # Ends the effect of `#hold`.
+    def release : Nil
+      returned = @session.synchronize do
+        @held = false
+        return_credit
+      end
+      @session.wake if returned
     end
 
     # Whether `#close` was called.
@@ -324,8 +352,10 @@ module QUIC
       @session.synchronize do
         return if @closed
         @closed = true
+        @held = false
         finish_writing if writable?
         abandon_reading(0_u64)
+        return_credit
         @session.forget_watched(self)
         @readers.wake
         @writers.wake
@@ -342,10 +372,11 @@ module QUIC
     #   does not want to receive any more. Data that was received before is not
     #   needed to notice this, and does not have to be read.
     # * Raises `ConnectionError` if the connection ends before.
-    # * Raises `IO::TimeoutError` if nothing of this happens within *timeout*.
+    # * Raises `IO::TimeoutError` if nothing of this happens within *timeout*, and
+    #   `Cancelled` if not before *cancel* is closed.
     #
     # After `#close`, it returns when the peer has what was written.
-    def wait_closed(timeout : Time::Span? = nil) : Nil
+    def wait_closed(timeout : Time::Span? = nil, *, cancel : Channel(Nil)? = nil) : Nil
       deadline = timeout.try { |span| Time.instant + span }
       @session.synchronize do
         loop do
@@ -354,7 +385,7 @@ module QUIC
           return if @over
           check_connection
           watchers = @watchers ||= Waiters.new
-          @session.wait(watchers, deadline) || raise IO::TimeoutError.new("The stream is not over")
+          @session.wait(watchers, deadline, cancel) || raise IO::TimeoutError.new("The stream is not over")
         end
       end
     end
@@ -416,13 +447,13 @@ module QUIC
       @end_received = true if @read_state.received?
       @read_state = ReadState::Done
       @session.return_growth(@window - @session.config.stream_window)
-      release
+      return_credit
     end
 
     # Lets the peer open another stream if nobody needs this one any more, and
     # returns whether it does.
-    private def release : Bool
-      return false if !@counted || !@accepted || @attached || !@read_state.done?
+    private def return_credit : Bool
+      return false if !@counted || !@accepted || @held || @attached || !@read_state.done?
       @counted = false
       @session.allow_stream(kind)
       true
@@ -447,7 +478,7 @@ module QUIC
     # Returns whether the session has something to send because of this.
     def accept : Bool
       @accepted = true
-      release
+      return_credit
     end
 
     # :nodoc:
@@ -601,7 +632,7 @@ module QUIC
       @outgoing.clear
       add_in_flight(-@in_flight)
       give_back_memory
-      release
+      return_credit
       wake_all
     end
 

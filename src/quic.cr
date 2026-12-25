@@ -7,6 +7,7 @@ require "socket"
 require "openssl"
 require "ngtcp2"
 require "sync/mutex"
+require "wait_group"
 
 require "./quic/errors"
 require "./quic/close_reason"

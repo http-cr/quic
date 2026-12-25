@@ -227,6 +227,10 @@ describe QUIC::Stream do
         local.close_write
         remote.gets_to_end.should eq "question"
         expect_raises(IO::TimeoutError) { remote.wait_closed(1.millisecond) }
+        cancel = Channel(Nil).new
+        cancelled = in_fiber { remote.wait_closed(cancel: cancel) }
+        cancel.close
+        receive(cancelled).should be_a(QUIC::Cancelled)
         remote << "answer"
         remote.close
         waiters.each { |waiter| receive(waiter).should be_nil }

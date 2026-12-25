@@ -54,6 +54,14 @@ module QUIC
     end
   end
 
+  # What was waited for is not wanted any more. See the *cancel* argument of
+  # `Session#open_stream`, `Session#send_datagram` and `Stream#wait_closed`.
+  class Cancelled < Error
+    def initialize(message = "Waiting was cancelled")
+      super
+    end
+  end
+
   # A datagram cannot be sent: it is too large, or the peer does not support
   # them. See `Session#max_datagram_size`.
   class DatagramError < Error

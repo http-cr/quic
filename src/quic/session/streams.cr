@@ -11,18 +11,9 @@ module QUIC
     #
     # Raises `IO::TimeoutError` if nothing happens within *timeout*.
     #
-    # ```
-    # server = QUIC::Server.new(OpenSSL::SSL::Context::Server.new)
-    # server.handle("echo") do |session|
-    #   while stream = session.accept_stream
-    #     spawn do
-    #       IO.copy(stream, stream)
-    #     ensure
-    #       stream.close
-    #     end
-    #   end
-    # end
-    # ```
+    # To handle all streams, use `#each_stream` or `#handle_streams` instead of a loop: a
+    # variable that is assigned in a loop is the same one every time, so if a fiber
+    # started there uses it, it may get the stream of a later round.
     def accept_stream(timeout : Time::Span? = nil) : Stream?
       deadline = deadline(timeout)
       released = false
@@ -37,18 +28,76 @@ module QUIC
       stream
     end
 
+    # Calls the block with every stream that the peer opens, until the connection is
+    # over. The next one has to wait until the block returns.
+    #
+    # ```
+    # server = QUIC::Server.new(OpenSSL::SSL::Context::Server.new)
+    # server.handle("log") do |session|
+    #   session.each_stream do |stream|
+    #     puts stream.gets_to_end
+    #     stream.close
+    #   end
+    # end
+    # ```
+    def each_stream(& : Stream ->) : Nil
+      while stream = accept_stream
+        yield stream
+      end
+    end
+
+    # Calls the block with every stream that the peer opens, each in a fiber of its own,
+    # and closes the stream afterwards. Returns when the connection is over and all blocks
+    # have returned.
+    #
+    # If the block raises, the stream is reset, and the peer asked to stop, with
+    # *error_code*. That is all that happens after an `IO::Error`, because peers can give
+    # up streams at any time; other errors are logged.
+    #
+    # ```
+    # server = QUIC::Server.new(OpenSSL::SSL::Context::Server.new)
+    # server.handle("echo") do |session|
+    #   session.handle_streams do |stream|
+    #     IO.copy(stream, stream)
+    #   end
+    # end
+    # ```
+    def handle_streams(*, error_code : Int = 0, &block : Stream ->) : Nil
+      code = Session.check_code(error_code)
+      WaitGroup.wait do |group|
+        each_stream do |stream|
+          group.spawn(name: "QUIC stream") { handle(stream, code, block) }
+        end
+      end
+    end
+
+    private def handle(stream, error_code, block) : Nil
+      block.call(stream)
+    rescue error
+      if error.is_a?(IO::Error)
+        Log.debug(exception: error) { "Giving up #{stream.inspect}" }
+      else
+        Log.error(exception: error) { "Unhandled exception in the handler of #{stream.inspect}" }
+      end
+      stream.reset(error_code) if stream.writable?
+      stream.stop_sending(error_code) if stream.readable?
+    ensure
+      stream.close
+    end
+
     # Opens a stream. The peer notices when something is written or the stream is
     # closed. Waits while the peer does not allow another one.
     #
-    # Raises `ConnectionError` if the connection is over, and `IO::TimeoutError` if
-    # there is no stream within *timeout*.
-    def open_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil) : Stream
+    # Raises `ConnectionError` if the connection is over, `IO::TimeoutError` if there is
+    # no stream within *timeout*, and `Cancelled` if there is none before *cancel* is
+    # closed.
+    def open_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil, cancel : Channel(Nil)? = nil) : Stream
       deadline = deadline(timeout)
       synchronize do
         loop do
           stream = open(kind)
           return stream if stream
-          wait(@openers, deadline) || raise IO::TimeoutError.new("The peer does not allow another stream")
+          wait(@openers, deadline, cancel) || raise IO::TimeoutError.new("The peer does not allow another stream")
         end
       end
     end
