@@ -100,6 +100,15 @@ describe QUIC::Session do
       end
     end
 
+    it "asks the peer to stop if the block raises" do
+      with_sessions do |client, server|
+        spawn { server.handle_streams(error_code: 7) { |_| raise IO::Error.new("oops") } }
+        stream = client.open_stream
+        stream.write_timeout = LIMIT
+        expect_raises(QUIC::StopSending) { loop { stream.write(Bytes.new(10_000)) } }.code.should eq 7
+      end
+    end
+
     it "resets the stream even if the error cannot be logged" do
       with_sessions do |client, server|
         # The fiber says on standard error what has happened to it.
@@ -243,6 +252,9 @@ describe QUIC::Session do
           end
           eventually { remotes.all?(&.@over) }
           remotes.none?(&.finished?).should be_true
+          open, other = stream_pair(client, server)
+          other.finished?.should be_false
+          {open, other}.each(&.close)
           3.times { stream_pair(client, server).each(&.close) }
           client.open_stream?(:unidirectional).should be_nil
           remotes.each { |remote| finish.call(remote) }
