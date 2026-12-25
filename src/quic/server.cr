@@ -1,481 +1,199 @@
 module QUIC
-  # High-level QUIC server
+  # Accepts QUIC connections.
   #
-  # Server provides a simple API for creating QUIC servers following the
-  # Crystal HTTP::Server pattern with handler middleware support.
-  #
-  # Example with block (simple stream handling):
   # ```
-  # server = QUIC::Server.new do |stream, context|
-  #   # Echo server
-  #   stream.each_line { |line| stream.puts line }
+  # context = OpenSSL::SSL::Context::Server.new
+  # context.certificate_chain = "server.crt"
+  # context.private_key = "server.key"
+  #
+  # server = QUIC::Server.new(context)
+  # server.handle("echo") do |session|
+  #   while stream = session.accept_stream
+  #     spawn do
+  #       IO.copy(stream, stream)
+  #     ensure
+  #       stream.close
+  #     end
+  #   end
   # end
   #
-  # server.bind("0.0.0.0", 4433, ssl_context)
-  # server.listen # Blocking
-  # ```
-  #
-  # Example with handler classes:
-  # ```
-  # server = QUIC::Server.new([
-  #   QUIC::LogHandler.new,
-  #   EchoHandler.new,
-  # ])
-  # server.bind("0.0.0.0", 4433, ssl_context)
+  # server.bind("localhost", 4433)
   # server.listen
   # ```
+  #
+  # Every session has a handler of its own, chosen by application protocol
+  # (ALPN), in a fiber of its own. A handler that is slow, or raises, does not
+  # affect others. When it returns, the session is closed as soon as written data
+  # has arrived, and if it raises, immediately.
   class Server
-    # :nodoc:
-    # Logger for server binding, routing, and session events.
-    Log = ::Log.for(self)
+    getter config : Config
 
-    @endpoints : Array(BoundEndpoint)
-    @session_handler : SessionHandler
-    @sessions_by_address : Hash(String, Session)
-    @sessions_by_dcid : Hash(String, Session)
-    @closed : Bool
-    @listening : Bool
+    @contexts = {} of String => OpenSSL::SSL::Context::Server
+    # Keeps the TLS configuration of additional hosts alive.
+    @tls = [] of Ngtcp2::ServerTLS
+    @handlers = {} of String => Session ->
+    @links = [] of Link
+    @endpoint : ServerEndpoint?
+    @mutex = Sync::Mutex.new
+    @closed = false
+    @done = Channel(Nil).new
 
-    # Returns `true` if the server has been closed via `#close`.
-    #
-    # ```
-    # server.close
-    # server.closed? # => true
-    # ```
-    getter? closed : Bool
-
-    # Returns `true` if the server is currently listening for incoming packets.
-    #
-    # ```
-    # puts "Server is running" if server.listening?
-    # ```
-    getter? listening : Bool
-
-    # Create a new QUIC server with a stream handler block
-    #
-    # The handler block is called for each new stream from any session,
-    # automatically spawned in a separate fiber for concurrent processing.
-    #
-    # ```
-    # server = QUIC::Server.new do |stream, context|
-    #   puts "New stream #{stream.id} from #{context.session.remote_address}"
-    #   stream.each_line { |line| stream.puts line }
-    # end
-    # ```
-    def self.new(&block : Stream, Context ->) : Server
-      proc = ->(ctx : Context) { block.call(ctx.stream, ctx) }
-      new(SessionHandler.new(proc))
+    # *context* has the certificate for clients that do not ask for one of the
+    # names given to `#add_host`. It is prepared for QUIC, so it cannot be used for
+    # anything else, such as HTTPS over TCP.
+    def initialize(@context : OpenSSL::SSL::Context::Server, config : Config = Config.new)
+      @config = config.dup
     end
 
-    # Create a new QUIC server with a single handler
+    # Runs the block with every session that uses the application protocol *alpn*.
+    # The protocols that were added first are preferred. Clients that offer none
+    # of them are turned away.
     #
-    # ```
-    # server = QUIC::Server.new(EchoHandler.new)
-    # ```
-    def self.new(handler : Handler) : Server
-      new(SessionHandler.new([handler]))
-    end
-
-    # Create a new QUIC server with a handler chain
-    #
-    # Handlers are called in order, with each handler able to call
-    # `call_next(context)` to pass control to the next handler.
-    #
-    # ```
-    # server = QUIC::Server.new([
-    #   QUIC::LogHandler.new,
-    #   CompressionHandler.new,
-    #   EchoHandler.new,
-    # ])
-    # ```
-    def self.new(handlers : Array(Handler)) : Server
-      new(SessionHandler.new(handlers))
-    end
-
-    # Create a new QUIC server with a SessionHandler
-    #
-    # Use this when you need full control over session lifecycle events.
-    #
-    # ```
-    # class MyApp < QUIC::SessionHandler
-    #   def on_session(session)
-    #     puts "Connected: #{session.remote_address}"
-    #   end
-    # end
-    #
-    # server = QUIC::Server.new(MyApp.new([EchoHandler.new]))
-    # ```
-    def initialize(@session_handler : SessionHandler)
-      @endpoints = [] of BoundEndpoint
-      @sessions_by_address = {} of String => Session
-      @sessions_by_dcid = {} of String => Session
-      @closed = false
-      @listening = false
-    end
-
-    # Bind to a host and port with TLS context
-    #
-    # Creates a new endpoint listening on the specified address and returns
-    # the actual bound address (useful when port is 0 for random ports).
-    #
-    # Raises if server is already listening or closed.
-    #
-    # ```
-    # ssl_ctx = OpenSSL::SSL::Context::Server.new
-    # ssl_ctx.certificate_chain = "cert.pem"
-    # ssl_ctx.private_key = "key.pem"
-    #
-    # addr = server.bind("127.0.0.1", 4433, ssl_ctx)
-    # puts "Bound to #{addr}"
-    # ```
-    def bind(
-      host : String,
-      port : Int32,
-      ssl_context : OpenSSL::SSL::Context::Server,
-    ) : Socket::IPAddress
-      raise "Can't bind to running server" if listening?
-      raise "Can't bind to closed server" if closed?
-
-      # Create and start endpoint
-      endpoint = Endpoint.new(host: host, port: port)
-      endpoint.start
-
-      bound_endpoint = BoundEndpoint.new(endpoint, ssl_context)
-      @endpoints << bound_endpoint
-
-      Log.info { "Bound to #{endpoint.bound_address}" }
-      endpoint.bound_address
-    end
-
-    # Bind to a socket address with TLS context
-    #
-    # Creates a new endpoint listening on the specified address and returns
-    # the actual bound address.
-    #
-    # Raises if server is already listening or closed.
-    #
-    # ```
-    # ssl_ctx = OpenSSL::SSL::Context::Server.new
-    # ssl_ctx.certificate_chain = "cert.pem"
-    # ssl_ctx.private_key = "key.pem"
-    #
-    # addr = Socket::IPAddress.new("127.0.0.1", 4433)
-    # server.bind(addr, ssl_ctx)
-    # ```
-    def bind(
-      address : Socket::IPAddress,
-      ssl_context : OpenSSL::SSL::Context::Server,
-    ) : Socket::IPAddress
-      bind(address.address, address.port, ssl_context)
-    end
-
-    # Start listening on all bound endpoints (blocking)
-    #
-    # Spawns a packet processor fiber for each bound endpoint and blocks
-    # until the server is closed. Each endpoint processes packets independently.
-    #
-    # Raises if server is already listening, closed, or has no endpoints.
-    #
-    # ```
-    # server.bind("127.0.0.1", 4433, ssl_ctx)
-    # server.listen # Blocks here
-    # ```
-    def listen : Nil
-      raise "Can't re-start closed server" if closed?
-      raise "Can't start server with no endpoints, use #bind first" if @endpoints.empty?
-      raise "Can't start running server" if listening?
-
-      @listening = true
-      done = Channel(Nil).new
-
-      # Start a packet processor for each endpoint
-      @endpoints.each do |bound_endpoint|
-        spawn process_endpoint(bound_endpoint, done)
+    # Raises `Error` if the server is listening already.
+    def handle(alpn : String, &handler : Session ->) : self
+      configure do
+        raise ArgumentError.new("Invalid application protocol: #{alpn.inspect}") unless 1 <= alpn.bytesize <= 255
+        @handlers[alpn] = handler
       end
-
-      # Block until all endpoints finish (server closed)
-      @endpoints.size.times { done.receive }
+      self
     end
 
-    # Convenience method: bind and listen in one call
+    # Uses the certificate of *context* for clients that ask for *name*, which can
+    # be a wildcard like `"*.example.com"`. Sessions of all hosts have the same
+    # handlers, which can look at `Session#server_name`.
     #
-    # Equivalent to calling `bind` followed by `listen`.
-    #
-    # ```
-    # ssl_ctx = OpenSSL::SSL::Context::Server.new
-    # ssl_ctx.certificate_chain = "cert.pem"
-    # ssl_ctx.private_key = "key.pem"
-    #
-    # server.listen("127.0.0.1", 4433, ssl_ctx)
-    # ```
-    def listen(
-      host : String,
-      port : Int32,
-      ssl_context : OpenSSL::SSL::Context::Server,
-    ) : Nil
-      bind(host, port, ssl_context)
-      listen
+    # Raises `Error` if the server is listening already.
+    def add_host(name : String, context : OpenSSL::SSL::Context::Server) : self
+      configure { @contexts[name.downcase.rchop('.')] = context }
+      self
     end
 
-    # Convenience method: bind and listen in one call
-    #
-    # Equivalent to calling `bind` followed by `listen`.
-    #
-    # ```
-    # ssl_ctx = OpenSSL::SSL::Context::Server.new
-    # ssl_ctx.certificate_chain = "cert.pem"
-    # ssl_ctx.private_key = "key.pem"
-    #
-    # addr = Socket::IPAddress.new("127.0.0.1", 4433)
-    # server.listen(addr, ssl_ctx)
-    # ```
-    def listen(
-      address : Socket::IPAddress,
-      ssl_context : OpenSSL::SSL::Context::Server,
-    ) : Nil
-      bind(address, ssl_context)
-      listen
+    private def configure(&) : Nil
+      @mutex.synchronize do
+        raise Error.new("The server is listening already") if @endpoint
+        raise Error.new("The server is closed") if @closed
+        yield
+      end
     end
 
-    # Close the server and all endpoints
+    # Receives connections at *host*, an address or a name, and *port*, or any
+    # port if it is 0. Returns the address. Can be called several times, for
+    # different addresses, also while listening.
     #
-    # Stops packet processing on all endpoints and closes all sockets.
-    # Safe to call multiple times (idempotent).
-    #
-    # ```
-    # server.close
-    # ```
-    def close : Nil
-      return if closed?
-      @closed = true
-      @listening = false
-
-      # Give processors time to see closed flag
-      Fiber.yield
-
-      @endpoints.each(&.close)
+    # `"0.0.0.0"` stands for all IPv4 addresses, and `"::"` for all IPv6 addresses
+    # only. On machines with several addresses, better give each of them: replies
+    # come from the address that the system prefers, which may not be the one that
+    # the client used.
+    def bind(host : String, port : Int32) : Socket::IPAddress
+      error = nil
+      Socket::Addrinfo.udp(host, port) do |info|
+        return bind(info.ip_address)
+      rescue ex : Socket::Error
+        error = ex
+      end
+      raise error || Socket::Error.new("No address for #{host}")
     end
 
-    # Enumerate all bound addresses
-    #
-    # ```
-    # server.each_address do |addr|
-    #   puts "Listening on #{addr}"
-    # end
-    # ```
-    def each_address(& : Socket::IPAddress ->)
-      @endpoints.each { |endpoint| yield endpoint.bound_address }
+    # :ditto:
+    def bind(address : Socket::IPAddress) : Socket::IPAddress
+      link = Link.bind(address, config.socket_buffer_size)
+      @mutex.synchronize do
+        if @closed
+          link.close
+          raise Error.new("The server is closed")
+        end
+        @links << link
+        @endpoint.try { |endpoint| start(link, endpoint) }
+      end
+      link.local_address
     end
 
-    # Get array of all bound addresses
-    #
-    # ```
-    # addrs = server.addresses
-    # puts "Listening on #{addrs.size} addresses"
-    # ```
+    # The addresses the server is bound to.
     def addresses : Array(Socket::IPAddress)
-      @endpoints.map(&.bound_address)
+      @mutex.synchronize { @links.map(&.local_address) }
     end
 
-    # Convert CID bytes to hex string for hash key
-    private def cid_to_key(ptr : UInt8*, len : LibC::SizeT) : String
-      Slice.new(ptr, len.to_i).hexstring
+    # Accepts connections until `#close` is called. Clients that connect between
+    # `#bind` and this have to wait, but are not lost.
+    def listen : Nil
+      @mutex.synchronize do
+        raise Error.new("The server is closed") if @closed
+        raise Error.new("The server is listening already") if @endpoint
+        raise Error.new("The server is not bound to an address") if @links.empty?
+        raise Error.new("The server has no handlers") if @handlers.empty?
+        endpoint = @endpoint = create_endpoint
+        @links.each { |link| start(link, endpoint) }
+      end
+      @done.receive?
     end
 
-    # Process packets for a single endpoint
-    private def process_endpoint(bound_endpoint : BoundEndpoint, done : Channel(Nil))
-      loop do
-        break if closed?
-
-        if datagram = bound_endpoint.receive_datagram
-          route_datagram(bound_endpoint, datagram)
-        end
-      rescue ex
-        Log.error(exception: ex) { "Error processing packet" }
-      end
-    ensure
-      done.send(nil)
+    # Whether `#listen` was called, and `#close` was not.
+    def listening? : Bool
+      @mutex.synchronize { !@endpoint.nil? && !@closed }
     end
 
-    # Route a received datagram to the appropriate session
-    private def route_datagram(bound_endpoint : BoundEndpoint, datagram : Endpoint::Datagram) : Nil
-      # Parse packet to extract CIDs (server SCIDs are 16 bytes for short headers)
-      version_cid = Ngtcp2::LibNgtcp2::VersionCID.new
-      result = Ngtcp2::LibNgtcp2.ngtcp2_pkt_decode_version_cid(
-        pointerof(version_cid),
-        datagram.payload.to_unsafe,
-        datagram.payload.size.to_u64,
-        16_u64
-      )
-
-      # Try to find existing session via DCID or address
-      session = find_session_by_dcid(result, version_cid)
-      session ||= find_session_by_address(datagram.remote, result, version_cid)
-
-      if session
-        process_existing_session(session, datagram, bound_endpoint)
-      else
-        is_long_header = !datagram.payload.empty? && (datagram.payload[0] & 0x80) != 0
-        return unless is_long_header
-        create_session_from_initial(bound_endpoint, datagram, result, version_cid)
-      end
+    def closed? : Bool
+      @mutex.synchronize { @closed }
     end
 
-    # Look up session by DCID (destination connection ID)
-    private def find_session_by_dcid(parse_result : Int32, version_cid : Ngtcp2::LibNgtcp2::VersionCID) : Session?
-      return unless parse_result == 0 && version_cid.dcidlen > 0
-
-      dcid_key = cid_to_key(version_cid.dcid, version_cid.dcidlen)
-      found_session = @sessions_by_dcid[dcid_key]?
-      Log.debug { "DCID lookup: #{dcid_key} -> #{found_session ? "found" : "not found"}" }
-
-      if found_session && !found_session.closing?
-        Log.debug { "Routed to session via DCID" }
-        found_session
-      else
-        Log.debug { "Found session via DCID but it's closing" } if found_session
-        nil
-      end
+    private def start(link, endpoint) : Nil
+      endpoint.add(link)
+      spawn(name: "QUIC::Server #{link.local_address}") { link.read(endpoint) }
     end
 
-    # Look up session by remote address (fallback for Initial packets)
-    private def find_session_by_address(remote : Socket::IPAddress, parse_result : Int32, version_cid : Ngtcp2::LibNgtcp2::VersionCID) : Session?
-      remote_key = remote.to_s
-      found_session = @sessions_by_address[remote_key]?
-      Log.debug { "Address lookup: #{remote_key} -> #{found_session ? "found" : "not found"}" }
-      return unless found_session
-
-      # Check if this is a reconnection (different SCID)
-      if reconnection?(parse_result, version_cid, found_session)
-        Log.debug { "Detected reconnection from #{remote_key}, will create new session" }
-        return
+    private def create_endpoint : ServerEndpoint
+      alpn = @handlers.keys
+      tls = Ngtcp2::ServerTLS.new(@context, alpn: alpn, early_data: config.early_data?)
+      unless @contexts.empty?
+        @contexts.each_value { |context| @tls << Ngtcp2::ServerTLS.new(context, alpn: alpn, early_data: config.early_data?) }
+        @context.on_server_name { |name| context_for(name.downcase) }
       end
-
-      if found_session.closing?
-        Log.debug { "Found session via address but it's closing" }
-        return
-      end
-
-      Log.debug { "Routed to session via address" }
-      found_session
+      handlers = @handlers
+      ServerEndpoint.new(config, tls) { |session| handlers[session.alpn].call(session) }
     end
 
-    # Check if packet indicates a reconnection attempt
-    private def reconnection?(parse_result : Int32, version_cid : Ngtcp2::LibNgtcp2::VersionCID, session : Session) : Bool
-      return false unless parse_result == 0 && version_cid.scidlen > 0
-
-      packet_scid = Bytes.new(version_cid.scidlen.to_i) { |i| version_cid.scid[i] }
-      session_dcid = session.config.server_dcid
-      return false unless session_dcid
-
-      Log.debug { "Comparing packet SCID (#{packet_scid.hexstring}) vs session DCID (#{session_dcid.hexstring})" }
-      if packet_scid != session_dcid
-        true
-      else
-        Log.debug { "Same SCID - retransmission, not reconnection" }
-        false
-      end
+    private def context_for(name : String) : OpenSSL::SSL::Context::Server?
+      @contexts[name]? || name.index('.').try { |dot| @contexts["*#{name[dot..]}"]? }
     end
 
-    # Process packet for existing session
-    private def process_existing_session(session : Session, datagram : Endpoint::Datagram, bound_endpoint : BoundEndpoint) : Nil
-      session.receive_datagram(datagram.payload, datagram.remote)
-      session.send_stream_data
-
-      # Send response packets
-      session.dequeue_datagrams.each do |response|
-        bound_endpoint.send_datagram(response, datagram.remote)
-      end
-
-      # Handle timeouts and send any timeout-generated packets
-      now = QUIC.now_ns
-      session.handle_timeout(now)
-      session.dequeue_datagrams.each do |response|
-        bound_endpoint.send_datagram(response, datagram.remote)
-      end
+    # The sessions that are not over.
+    def sessions : Array(Session)
+      @endpoint.try(&.sessions) || [] of Session
     end
 
-    # Create a new session from an initial packet
-    private def create_session_from_initial(
-      bound_endpoint : BoundEndpoint,
-      datagram : Endpoint::Datagram,
-      parse_result : Int32,
-      version_cid : Ngtcp2::LibNgtcp2::VersionCID,
-    ) : Nil
-      if parse_result != 0
-        Log.warn { "Failed to parse initial packet from #{datagram.remote}: error #{parse_result}" }
-        return
-      end
-
-      Log.debug { "New connection from #{datagram.remote}" }
-
-      # For server: client's SCID becomes our DCID, client's DCID becomes our SCID
-      server_dcid_bytes = Bytes.new(version_cid.scidlen.to_i) { |i| version_cid.scid[i] }
-      server_scid_bytes = Bytes.new(version_cid.dcidlen.to_i) { |i| version_cid.dcid[i] }
-
-      # Create config with swapped CIDs
-      config = Config.new(
-        role: Session::Role::Server,
-        original_dcid: server_scid_bytes, # Server's original DCID
-        server_dcid: server_dcid_bytes,
-        server_scid: server_scid_bytes
-      )
-      config.client_chosen_version = version_cid.version
-
-      # Create session WITHOUT automatic transport
-      # The server's packet processor will drive the transport
-      session = Session.new(
-        endpoint: bound_endpoint.endpoint,
-        remote_address: datagram.remote,
-        config: config,
-        ssl_context: bound_endpoint.ssl_context,
-        auto_start_transport: false
-      )
-
-      # Track session by remote address
-      # If there's already a session for this address, it's a reconnection
-      # We must remove the old one first
-      remote_key = datagram.remote.to_s
-      if old_session = @sessions_by_address[remote_key]?
-        Log.debug { "Client reconnecting from #{remote_key}, removing old session" }
-        @sessions_by_address.delete(remote_key)
-        # Clean up old session's CIDs from routing table
-        old_session.scids.each do |cid|
-          @sessions_by_dcid.delete(cid.hexstring)
-        end
-      end
-      @sessions_by_address[remote_key] = session
-
-      # Register callback to track session SCIDs in our routing table
-      session.on_new_connection_id = ->(cid_bytes : Bytes) {
-        cid_key = cid_bytes.hexstring
-        @sessions_by_dcid[cid_key] = session
-      }
-
-      session.on_remove_connection_id = ->(cid_bytes : Bytes) {
-        cid_key = cid_bytes.hexstring
-        @sessions_by_dcid.delete(cid_key)
-      }
-
-      # Dispatch to handler (spawned automatically)
-      dispatch_session(session)
-
-      # Process the initial packet
-      session.receive_datagram(datagram.payload, datagram.remote)
-
-      # Send handshake response
-      session.dequeue_datagrams.each do |response|
-        bound_endpoint.send_datagram(response, datagram.remote)
-      end
-
-      Log.info { "Created session for #{datagram.remote}" }
+    # Refuses new connections from now on, and waits until all sessions are over,
+    # but no longer than *timeout*. Returns whether they are. The server is not
+    # closed yet.
+    #
+    # Only the application protocol can ask clients to finish, so do that before,
+    # for each of `#sessions`, or after `#stop_accepting`.
+    def drain(timeout : Time::Span) : Bool
+      stop_accepting
+      @endpoint.try(&.wait_idle(timeout)) != false
     end
 
-    # Dispatch a session to the handler
-    # Sets the handler on the session, which triggers on_session callback
-    # and sets up stream dispatching
-    private def dispatch_session(session : Session)
-      session.handler = @session_handler
+    # Refuses new connections from now on. Existing ones go on.
+    def stop_accepting : Nil
+      @endpoint.try(&.stop_accepting)
+    end
+
+    # Closes all sessions with *code* and *reason*, and the sockets. `#listen`
+    # returns. Use `#drain` before to let sessions finish.
+    def close(code : Int = 0, reason : String = "") : Nil
+      info = Ngtcp2::CloseInfo.application(Session.check_code(code), reason)
+      @mutex.synchronize do
+        return if @closed
+        @closed = true
+      end
+      if endpoint = @endpoint
+        endpoint.stop_accepting
+        sessions = endpoint.router.sessions
+        sessions.each(&.request_close(info))
+        sessions.each(&.wait_parted)
+        sessions.each(&.abandon)
+      end
+      @links.each(&.close)
+      @done.close
     end
   end
 end

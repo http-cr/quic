@@ -1,102 +1,82 @@
 module QUIC
   class Session
-    # Sends an unreliable QUIC `DATAGRAM` frame (RFC 9221).
-    #
-    # Returns `true` if the datagram was accepted and queued for transmission,
-    # or `false` if the connection is closed, not established, or rejected the frame.
-    #
-    # ```
-    # if session.send_datagram("heartbeat".to_slice)
-    #   puts "Datagram queued"
-    # end
-    # ```
-    def send_datagram(data : Bytes) : Bool
-      connection = @connection
-      result = @connection_result
-      return false unless connection && result
-      return false if @closing
+    @received_datagrams = Deque(Bytes).new
+    @datagram_receivers = Waiters.new
+    @dropped_datagrams = 0_u64
+    @queued_datagrams = Deque(Bytes).new
+    @datagram_senders = Waiters.new
 
-      dgram_id = @next_dgram_id
-      @next_dgram_id += 1
-      buf = tx_packet_buffer
-      written, accepted = connection.write_datagram(
-        result.path_storage,
-        buf,
-        dgram_id,
-        data,
-        0_u32,
-        timestamp
-      )
+    # The size of the largest datagram that can be sent. It changes with the
+    # path. Nil if the peer does not support datagrams, and before the handshake
+    # and after the end of the connection.
+    def max_datagram_size : Int32?
+      synchronize { connection?.try(&.max_datagram_size) }
+    end
 
-      if written > 0
-        queue_datagram(buf[0, written].dup)
-        return accepted != 0
+    # Queues a datagram, which may arrive or not, and in any order (RFC 9221).
+    # Waits while `Config#datagram_send_queue` others were not sent yet.
+    #
+    # Raises `DatagramError` if *data* is larger than `#max_datagram_size` or the
+    # peer does not support datagrams, and `ConnectionError` if the connection is
+    # over. A datagram that is queued is dropped if it turns out to be too large
+    # when its turn comes, because the path changed.
+    def send_datagram(data : Bytes) : Nil
+      synchronize do
+        until queue_datagram(data)
+          wait(@datagram_senders)
+        end
       end
-      false
+      wake
     end
 
-    # Returns the maximum QUIC datagram payload size supported by the remote peer.
-    #
-    # Returns `0_u64` if the connection is not established or the peer disabled
-    # RFC 9221 datagrams.
-    #
-    # ```
-    # max_size = session.max_datagram_size
-    # puts "Peer accepts datagrams up to #{max_size} bytes" if max_size > 0
-    # ```
-    def max_datagram_size : UInt64
-      return 0_u64 unless conn = @connection
-      params = conn.remote_transport_params
-      return 0_u64 if params.null?
-      params.value.max_datagram_frame_size
+    # Same as `#send_datagram`, but returns false instead of waiting.
+    def send_datagram?(data : Bytes) : Bool
+      queued = synchronize { queue_datagram(data) }
+      wake if queued
+      queued
     end
 
-    # :nodoc:
-    # Invoked by ngtcp2 when a QUIC `DATAGRAM` frame is received from the peer.
-    #
-    # Dispatches *data* to the `#on_datagram` callback if configured.
-    #
-    # ```
-    # session.on_datagram = ->(payload : Bytes) { puts payload.size }
-    # session.on_recv_datagram("ping".to_slice)
-    # ```
-    def on_recv_datagram(data : Bytes) : Nil
-      Log.trace { "Received QUIC datagram (#{data.size} bytes)" }
-      @on_datagram.try(&.call(data))
+    private def queue_datagram(data : Bytes) : Bool
+      check_open
+      limit = connection.max_datagram_size
+      raise DatagramError.new("The peer does not support datagrams") unless limit
+      raise DatagramError.new("Datagram too large: #{data.size} instead of #{limit} bytes") if data.size > limit
+      return false if @queued_datagrams.size >= @config.datagram_send_queue
+      @queued_datagrams.push(data.dup)
+      true
     end
 
-    # :nodoc:
-    # Invoked by ngtcp2 when a previously sent datagram *dgram_id* is acknowledged.
+    # Waits for a datagram. Returns nil when the connection is over, after all
+    # datagrams received before were taken.
     #
-    # Subclasses can override this hook to track datagram delivery.
+    # If the application is too slow, the oldest are dropped, see
+    # `Config#datagram_receive_queue` and `#dropped_datagrams`.
     #
-    # ```
-    # class TrackingSession < QUIC::Session
-    #   def on_ack_datagram(dgram_id : UInt64)
-    #     puts "Datagram #{dgram_id} delivered"
-    #   end
-    # end
-    # ```
-    def on_ack_datagram(dgram_id : UInt64)
-      Log.trace { "Datagram #{dgram_id} acknowledged" }
-      # User applications can override this to track datagram delivery
+    # Raises `IO::TimeoutError` if nothing arrives within *timeout*.
+    def receive_datagram(timeout : Time::Span? = nil) : Bytes?
+      deadline = deadline(timeout)
+      synchronize do
+        while @verifying || @received_datagrams.empty?
+          return if @close_reason
+          wait(@datagram_receivers, deadline) || raise IO::TimeoutError.new("No datagram arrived")
+        end
+        @received_datagrams.shift
+      end
     end
 
-    # :nodoc:
-    # Invoked by ngtcp2 when a previously sent datagram *dgram_id* is declared lost.
-    #
-    # Subclasses can override this hook to handle datagram loss.
-    #
-    # ```
-    # class TrackingSession < QUIC::Session
-    #   def on_lost_datagram(dgram_id : UInt64)
-    #     puts "Datagram #{dgram_id} lost"
-    #   end
-    # end
-    # ```
-    def on_lost_datagram(dgram_id : UInt64)
-      Log.debug { "Datagram #{dgram_id} lost" }
-      # User applications can override this to handle datagram loss
+    # How many datagrams were received, but dropped because the application did
+    # not take them in time.
+    def dropped_datagrams : UInt64
+      synchronize { @dropped_datagrams }
+    end
+
+    private def store_datagram(data : Bytes) : Nil
+      if @received_datagrams.size >= @config.datagram_receive_queue
+        @received_datagrams.shift
+        @dropped_datagrams += 1
+      end
+      @received_datagrams.push(data.dup)
+      @datagram_receivers.wake
     end
   end
 end

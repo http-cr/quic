@@ -1,563 +1,317 @@
-require "spec"
 require "../spec_helper"
-require "socket"
-require "./support/endpoint_helpers_spec"
+
+# What the peer of a stream that is only reset does.
+private def limited_config(stream_window = 262_144, connection_window = 1_048_576, streams = 128) : QUIC::Config
+  config = QUIC::Config.new
+  config.stream_window = config.max_stream_window = stream_window
+  config.connection_window = config.max_connection_window = connection_window
+  config.max_streams_bidi = config.max_streams_uni = streams
+  config
+end
 
 describe QUIC::Stream do
-  it "creates streams with correct IDs for client bidirectional" do
-    endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-    begin
-      endpoint.start
-      remote = Socket::IPAddress.new("127.0.0.1", 4433)
+  describe "as an IO" do
+    it "blocks until there is data, and returns 0 only at the end" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        reader = in_fiber { remote.gets_to_end }
+        local << "one"
+        Fiber.yield
+        local << "two"
+        local.close_write
+        receive(reader).should eq "onetwo"
+        remote.read(Bytes.new(1)).should eq 0
+        remote.read(Bytes.new(1)).should eq 0
+      end
+    end
 
-      # Use NullBackend for unit testing
-      session = QUIC::Session.new(
-        endpoint: endpoint,
-        remote_address: remote
-      )
+    it "can be read by line, as the README says" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        local.puts "Hello, QUIC!"
+        remote.gets.should eq "Hello, QUIC!"
+        local.print "a\nb"
+        local.close_write
+        remote.each_line.to_a.should eq ["a", "b"]
+      end
+    end
 
-      # Create streams directly to test ID allocation
-      # Client-initiated bidirectional streams: 0, 4, 8, 12, ...
-      first = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-      second = QUIC::Stream.new(session, 4_u64, QUIC::Stream::Kind::Bidirectional)
+    it "can be peeked at" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        local << "ab"
+        remote.peek.first.should eq 'a'.ord
+        remote.read_string(2).should eq "ab"
+        local.close_write
+        remote.peek.should be_empty
+      end
+    end
 
-      first.id.should eq 0
-      second.id.should eq 4
-      first.kind.should eq QUIC::Stream::Kind::Bidirectional
-      second.kind.should eq QUIC::Stream::Kind::Bidirectional
-    ensure
-      endpoint.try &.close
+    it "does not wait to read nothing" do
+      with_sessions do |client, _|
+        client.open_stream.read(Bytes.empty).should eq 0
+      end
+    end
+
+    it "copies what is written" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        data = "abc".to_slice.dup
+        local.write(data)
+        data.fill(0)
+        remote.read_string(3).should eq "abc"
+      end
+    end
+
+    it "times out" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        remote.read_timeout = 1.millisecond
+        expect_raises(IO::TimeoutError) { remote.read_byte }
+        local << "x"
+        remote.read_timeout = LIMIT
+        remote.read_char.should eq 'x'
+
+        local.write_timeout = 1.millisecond
+        expect_raises(IO::TimeoutError) { local.write(Bytes.new(10_000_000)) }
+      end
+    end
+
+    it "raises when closed, and can be closed again" do
+      with_sessions do |client, server|
+        local, _ = stream_pair(client, server)
+        local.closed?.should be_false
+        2.times { local.close }
+        local.closed?.should be_true
+        expect_raises(IO::Error, "Closed stream") { local.read_byte }
+        expect_raises(IO::Error, "Closed stream") { local << "x" }
+      end
+    end
+
+    it "wakes its other fibers when closed" do
+      with_sessions do |client, server|
+        local, _ = stream_pair(client, server)
+        reader = in_fiber { local.read_byte }
+        writer = in_fiber { local.write(Bytes.new(10_000_000)) }
+        eventually { client.synchronize { !local.@readers.empty? && !local.@writers.empty? } }
+        local.close
+        receive(reader).should be_a(IO::Error)
+        receive(writer).should be_a(IO::Error)
+      end
     end
   end
 
-  it "buffers outgoing data per stream" do
-    endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-    begin
-      endpoint.start
-      remote = Socket::IPAddress.new("127.0.0.1", 4433)
-
-      # Use NullBackend for unit testing
-      session = QUIC::Session.new(
-        endpoint: endpoint,
-        remote_address: remote
-      )
-
-      # Create stream directly
-      stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-      payload_one = Bytes[1_u8, 2_u8]
-      payload_two = Bytes[3_u8]
-
-      stream.write(payload_one)
-      stream.write(payload_two)
-
-      stream.has_pending_data?.should be_true
-      vecs, fin = stream.get_send_data
-      vecs.size.should eq 1
-      fin.should be_false
-
-      # Total data should be combined
-      total_size = vecs.sum(&.len.to_i)
-      total_size.should eq 3
-    ensure
-      endpoint.try &.close
-    end
-  end
-
-  describe "FIN handling" do
-    it "write with fin=true sets FIN flag" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-        data = "Final message".to_slice
-
-        stream.write(data)
-        stream.finish
-
-        _, fin = stream.get_send_data
-        fin.should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "finish method sets FIN flag" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-        data = "Some data".to_slice
-
-        stream.write(data)
-        stream.finish
-
-        _, fin = stream.get_send_data
-        fin.should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "FIN with no data sends empty frame with FIN" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        stream.finish
-
-        vecs, fin = stream.get_send_data
-        vecs.size.should eq(0)
-        fin.should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "raises error when writing after FIN sent" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-        stream.finish
-
-        expect_raises(Exception, /Stream write finished/) do
-          stream.write("Can't write after FIN".to_slice)
+  it "knows its ID, kind and origin" do
+    with_sessions do |client, server|
+      {
+        {client, server, QUIC::StreamKind::Bidirectional, 0},
+        {client, server, QUIC::StreamKind::Unidirectional, 2},
+        {server, client, QUIC::StreamKind::Bidirectional, 1},
+        {server, client, QUIC::StreamKind::Unidirectional, 3},
+      }.each do |from, to, kind, id|
+        local = from.open_stream(kind)
+        local << "x"
+        remote = to.accept_stream(LIMIT).should_not be_nil
+        {local, remote}.each do |stream|
+          stream.id.should eq id
+          stream.kind.should eq kind
         end
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "FIN flag only sent when all data transmitted" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-        data = "Long message that will be sent in parts".to_slice
-
-        stream.write(data)
-        stream.finish
-
-        # First chunk - FIN should be false if not all data sent
-        vecs, fin = stream.get_send_data(max_size: 10)
-        vecs.size.should eq(1)
-        vecs[0].len.should eq(10)
-        fin.should be_false # Not all data sent yet
-
-        # Commit partial send
-        stream.commit_send_data(10)
-
-        # Continue sending
-        vecs2, _fin2 = stream.get_send_data(max_size: 10)
-        vecs2.size.should eq(1)
-
-        # Continue until all data sent
-        stream.commit_send_data(vecs2[0].len.to_i64)
-        _ = data.size - 20
-
-        # Final chunk - should have FIN
-        _, fin3 = stream.get_send_data
-        fin3.should be_true
-      ensure
-        endpoint.try &.close
+        local.local?.should be_true
+        local.writable?.should be_true
+        local.readable?.should eq kind.bidirectional?
+        remote.local?.should be_false
+        remote.readable?.should be_true
+        remote.writable?.should eq kind.bidirectional?
+        remote.session.should be to
       end
     end
   end
 
-  describe "commit_send_data flow control" do
-    it "advances send offset on commit" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-        data = "Test message".to_slice
-
-        stream.write(data)
-
-        # Get first 5 bytes
-        vecs, _ = stream.get_send_data(max_size: 5)
-        vecs[0].len.should eq(5)
-
-        # Commit those 5 bytes
-        stream.commit_send_data(5)
-
-        # Next get_send_data should return remaining bytes
-        vecs2, _ = stream.get_send_data
-        vecs2[0].len.should eq(data.size - 5)
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "clears buffer when all data committed" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-        data = "Short".to_slice
-
-        stream.write(data)
-        vecs, _ = stream.get_send_data
-        stream.commit_send_data(vecs[0].len.to_i64)
-
-        # After committing all data, should have no pending data (unless FIN)
-        stream.has_pending_data?.should be_false
-      ensure
-        endpoint.try &.close
-      end
+  it "has only one direction if it is unidirectional" do
+    with_sessions do |client, server|
+      local = client.open_stream(:unidirectional)
+      local << "x"
+      remote = server.accept_stream(LIMIT).should_not be_nil
+      expect_raises(IO::Error, "cannot be read") { local.read_byte }
+      expect_raises(IO::Error, "cannot be read") { local.stop_sending(0) }
+      expect_raises(IO::Error, "cannot be written") { remote << "x" }
+      expect_raises(IO::Error, "cannot be written") { remote.reset(0) }
+      expect_raises(IO::Error, "cannot be written") { remote.close_write }
+      local.close
+      remote.gets_to_end.should eq "x"
+      remote.close
     end
   end
 
-  describe "finished_reading? and finished_writing? state queries" do
-    it "finished_reading? true when FIN received and all data read" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        stream.finished_reading?.should be_false
-
-        # Receive data with FIN
-        data = "Message".to_slice
-        stream.receive_data(data, fin: true)
-
-        # FIN received but data not read yet
-        stream.finished_reading?.should be_false
-
-        # Read all data
-        buffer = Bytes.new(data.size)
-        stream.read(buffer)
-
-        # Now finished
-        stream.finished_reading?.should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "finished_reading? false when FIN not received" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # Receive data without FIN
-        data = "Partial".to_slice
-        stream.receive_data(data, fin: false)
-
-        # Read all data
-        buffer = Bytes.new(data.size)
-        stream.read(buffer)
-
-        # Not finished - no FIN received
-        stream.finished_reading?.should be_false
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "finished_writing? true when FIN sent" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        stream.finished_writing?.should be_false
-
-        stream.finish
-
-        stream.finished_writing?.should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "finished_writing? true after write with FIN and commit" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        data = "Final".to_slice
-        stream.write(data)
-        stream.finish
-
-        # Not finished until data actually sent
-        stream.finished_writing?.should be_false
-
-        # Send and commit the data
-        vecs, _ = stream.get_send_data
-        stream.commit_send_data(vecs[0].len.to_i64)
-
-        # Now finished writing
-        stream.finished_writing?.should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-  end
-
-  describe "data accumulation and reading" do
-    it "accumulates multiple receive_data calls" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        chunk1 = "Hello ".to_slice
-        chunk2 = "World".to_slice
-
-        stream.receive_data(chunk1, fin: false)
-        stream.available_to_read.should eq(chunk1.size)
-
-        stream.receive_data(chunk2, fin: false)
-        stream.available_to_read.should eq(chunk1.size + chunk2.size)
-
-        # Read all accumulated data
-        buffer = Bytes.new(chunk1.size + chunk2.size)
-        count = stream.read(buffer)
-
-        count.should eq(chunk1.size + chunk2.size)
-        String.new(buffer).should eq("Hello World")
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "partial reads update available_to_read correctly" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        data = "ABCDEFGHIJ".to_slice
-        stream.receive_data(data, fin: false)
-
-        stream.available_to_read.should eq(10)
-
-        # Read first 5 bytes
-        buffer1 = Bytes.new(5)
-        stream.read(buffer1)
-
-        stream.available_to_read.should eq(5)
-
-        # Read remaining 5 bytes
-        buffer2 = Bytes.new(5)
-        stream.read(buffer2)
-
-        stream.available_to_read.should eq(0)
-
-        String.new(buffer1).should eq("ABCDE")
-        String.new(buffer2).should eq("FGHIJ")
-      ensure
-        endpoint.try &.close
-      end
-    end
-  end
-
-  describe "large data handling" do
-    it "handles writing large data chunks" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # Write a large chunk (>16KB)
-        large_data = Bytes.new(20_000) { |i| (i % 256).to_u8 }
-        stream.write(large_data)
-
-        # Verify data is queued
-        stream.has_pending_data?.should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "handles reading large data chunks" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # Simulate receiving large data
-        large_data = Bytes.new(20_000) { |i| (i % 256).to_u8 }
-        stream.receive_data(large_data, false)
-
-        stream.available_to_read.should eq(20_000)
-
-        # Read it back
-        buffer = Bytes.new(20_000)
-        bytes_read = stream.read(buffer)
-
-        bytes_read.should eq(20_000)
-        buffer.should eq(large_data)
-        stream.available_to_read.should eq(0)
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "handles multiple large writes" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # Write multiple large chunks
-        3.times do |i|
-          data = Bytes.new(10_000) { |j| ((i * 10_000 + j) % 256).to_u8 }
-          stream.write(data)
+  describe "resets" do
+    it "tells a reader the code, instead of ending like a complete stream" do
+      with_sessions do |client, server|
+        {client, server}.each_permutation do |(from, to)|
+          local, remote = stream_pair(from, to)
+          reader = in_fiber { remote.read_byte }
+          local.reset(0x3141414141414140)
+          error = receive(reader).should be_a(QUIC::StreamReset)
+          error.code.should eq 0x3141414141414140
+          remote.reset_code.should eq 0x3141414141414140
+          # And again.
+          expect_raises(QUIC::StreamReset) { remote.gets_to_end }
+          expect_raises(IO::Error, "Stream was reset") { local << "x" }
         end
+      end
+    end
 
-        # All data should be queued
-        stream.has_pending_data?.should be_true
-      ensure
-        endpoint.try &.close
+    it "affects one direction only" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        local.reset(0)
+        expect_raises(QUIC::StreamReset) { remote.read_byte }
+        remote << "still here"
+        remote.close_write
+        local.gets_to_end.should eq "still here"
+      end
+    end
+
+    it "does nothing after everything arrived" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        local << "x"
+        local.close_write
+        client.drain(LIMIT).should be_true
+        local.reset(1)
+        remote.gets_to_end.should eq "x"
+        remote.reset_code.should be_nil
+      end
+    end
+
+    it "tells a writer that the peer does not want more" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        writer = in_fiber { local.write(Bytes.new(10_000_000)) }
+        remote.stop_sending(77)
+        error = receive(writer).should be_a(QUIC::StopSending)
+        error.code.should eq 77
+        local.stop_code.should eq 77
+        expect_raises(IO::Error, "Reading was stopped") { remote.read_byte }
+        remote << "other direction"
+        remote.close_write
+        local.gets_to_end.should eq "other direction"
+      end
+    end
+
+    it "asks the peer to stop when a stream is closed that was not read" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        writer = in_fiber { local.write(Bytes.new(10_000_000)) }
+        remote.close
+        receive(writer).should be_a(QUIC::StopSending)
+        local.stop_code.should eq 0
+      end
+    end
+
+    it "rejects codes that do not fit" do
+      with_sessions do |client, _|
+        stream = client.open_stream
+        expect_raises(ArgumentError) { stream.reset(-1) }
+        expect_raises(ArgumentError) { stream.stop_sending(1_u64 << 62) }
       end
     end
   end
 
-  describe "buffer boundary cases" do
-    it "handles reading exactly at buffer capacity" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # Receive exactly 1024 bytes
-        data = Bytes.new(1024) { |i| (i % 256).to_u8 }
-        stream.receive_data(data, false)
-
-        # Read with exactly matching buffer
-        buffer = Bytes.new(1024)
-        bytes_read = stream.read(buffer)
-
-        bytes_read.should eq(1024)
-        buffer.should eq(data)
-      ensure
-        endpoint.try &.close
+  describe "flow control" do
+    it "blocks a writer whose peer does not read, and bounds memory on both sides" do
+      config = limited_config(stream_window: 100_000)
+      with_sessions(server_config: config) do |client, server|
+        local, remote = stream_pair(client, server)
+        written = Atomic(Int32).new(0)
+        spawn do
+          loop do
+            local.write(Bytes.new(10_000))
+            written.add(10_000)
+          end
+        rescue IO::Error
+          # Closed at the end.
+        end
+        # Whoever is waiting now, waits for the reader.
+        eventually { client.synchronize { !local.@writers.empty? } && server.synchronize { remote.@incoming.bytesize } >= 99_999 }
+        server.synchronize { remote.@incoming.bytesize }.should be <= 100_000
+        written.get.should be <= client.config.send_buffer_size
+        # And goes on when there is one.
+        remote.read_fully(Bytes.new(2_000_000))
+        written.get.should be > client.config.send_buffer_size
       end
     end
 
-    it "handles reading with smaller buffer than available data" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # Receive 1000 bytes
-        data = Bytes.new(1000) { |i| (i % 256).to_u8 }
-        stream.receive_data(data, false)
-
-        stream.available_to_read.should eq(1000)
-
-        # Read with smaller buffer (500 bytes)
-        buffer = Bytes.new(500)
-        bytes_read = stream.read(buffer)
-
-        bytes_read.should eq(500)
-        buffer.should eq(data[0, 500])
-        stream.available_to_read.should eq(500) # 500 bytes remaining
-      ensure
-        endpoint.try &.close
+    it "does not block other streams if one is not read" do
+      with_sessions(server_config: limited_config(stream_window: 50_000)) do |client, server|
+        stuck, _ = stream_pair(client, server)
+        spawn { stuck.write(Bytes.new(100_000)) rescue nil }
+        local, remote = stream_pair(client, server)
+        spawn { local.write(Bytes.new(1_000_000)) }
+        remote.read_fully(Bytes.new(1_000_000))
       end
     end
 
-    it "handles empty read when no data available" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # No data received
-        stream.available_to_read.should eq(0)
-
-        # Try to read
-        buffer = Bytes.new(100)
-        bytes_read = stream.read(buffer)
-
-        bytes_read.should eq(0)
-      ensure
-        endpoint.try &.close
+    it "ends streams while the connection window is full" do
+      with_sessions(server_config: limited_config(stream_window: 50_000, connection_window: 50_000)) do |client, server|
+        first, first_remote = stream_pair(client, server)
+        second, second_remote = stream_pair(client, server)
+        first.write(Bytes.new(60_000))
+        eventually { server.synchronize { first_remote.@incoming.bytesize } > 40_000 }
+        second.close_write
+        second_remote.gets_to_end.should eq ""
       end
     end
 
-    it "handles zero-length write" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-
-        # Write empty data
-        empty_data = Bytes.new(0)
-        stream.write(empty_data)
-
-        # Should not crash, and should not have pending data
-        stream.has_pending_data?.should be_false
-      ensure
-        endpoint.try &.close
+    it "returns credit for data that nobody will read" do
+      # Without this, the connection window would be used up after a few rounds.
+      with_sessions(server_config: limited_config(stream_window: 40_000, connection_window: 50_000)) do |client, server|
+        10.times do |round|
+          local, remote = stream_pair(client, server)
+          local.write(Bytes.new(30_000))
+          eventually { server.synchronize { remote.@incoming.bytesize } == 30_000 }
+          case round % 3
+          when 0 then remote.close
+          when 1 then remote.stop_sending(1)
+          else
+            local.reset(1)
+            expect_raises(QUIC::StreamReset) { remote.gets_to_end }
+          end
+          {local, remote}.each(&.close)
+        end
       end
+    end
+
+    it "transfers more than the windows, with a small reader" do
+      with_sessions(server_config: limited_config(stream_window: 5_000, connection_window: 6_000)) do |client, server|
+        local, remote = stream_pair(client, server)
+        data = random_bytes(200_000)
+        spawn { local.write(data); local.close_write }
+        result = IO::Memory.new
+        buffer = Bytes.new(999)
+        while (size = remote.read(buffer)) > 0
+          result.write(buffer[0, size])
+        end
+        result.to_slice.should eq data
+      end
+    end
+  end
+
+  it "sends urgent data first" do
+    # A window that is smaller than what waits makes streams compete.
+    with_sessions(server_config: limited_config(stream_window: 1_000_000, connection_window: 100_000)) do |client, server|
+      slow, slow_remote = stream_pair(client, server)
+      fast, fast_remote = stream_pair(client, server)
+      slow.priority = QUIC::Priority.new(7)
+      fast.priority = QUIC::Priority.new(0)
+      slow.write(Bytes.new(500_000))
+      eventually { server.synchronize { slow_remote.@incoming.bytesize } > 90_000 }
+      fast.write(Bytes.new(500_000))
+      # Reading gives credit, which only the urgent stream gets.
+      received = server.synchronize { slow_remote.@incoming.bytesize }
+      slow_remote.read_fully(Bytes.new(received))
+      fast_remote.read_fully(Bytes.new(500_000))
+      server.synchronize { slow_remote.@incoming.bytesize }.should be < 100_000
+      slow_remote.read_fully(Bytes.new(500_000 - received))
     end
   end
 end

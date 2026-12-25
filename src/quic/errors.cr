@@ -1,119 +1,66 @@
 module QUIC
-  # Base exception class for all QUIC errors.
-  #
-  # Rescue `QUIC::Error` to catch any QUIC-specific failure, or rescue a
-  # specific subclass (`HandshakeTimeout`, `StreamLimitExceeded`,
-  # `ServerClosed`, `ConnectionClosed`) for fine-grained handling.
-  #
-  # ```
-  # begin
-  #   client = QUIC::Client.connect("example.com", 443)
-  #   stream = client.new_stream
-  # rescue ex : QUIC::Error
-  #   puts "QUIC error: #{ex.message}"
-  # end
-  # ```
-  class Error < Exception
+  # Base class of the errors of this shard. They are `IO::Error`s, because a
+  # `Stream` is an `IO`. Wrong arguments raise `ArgumentError`, and timeouts
+  # `IO::TimeoutError`.
+  class Error < IO::Error
   end
 
-  # Raised when a QUIC handshake does not complete within the configured timeout.
-  #
-  # The handshake timeout defaults to 30 seconds and can be configured via
-  # `ClientConfig#timeout` or `Session.new`. Common causes include unreachable
-  # peers, UDP packet loss, or firewalls blocking QUIC traffic.
-  #
-  # ## Raised by
-  #
-  # - `Session.new` (when `auto_start_transport` is `true`)
-  # - `Client.connect`
-  #
-  # ```
-  # begin
-  #   client = QUIC::Client.connect("example.com", 443) do |c|
-  #     c.timeout = 10.seconds
-  #   end
-  # rescue ex : QUIC::HandshakeTimeout
-  #   puts "Failed to connect: #{ex.message}"
-  # end
-  # ```
-  class HandshakeTimeout < Error
-  end
+  # The connection could not be established, or is over.
+  class ConnectionError < Error
+    # Why it is over.
+    getter reason : CloseReason
 
-  # Raised when attempting to open a stream but the peer's stream limit has been reached.
-  #
-  # QUIC connections enforce flow control limits on the number of concurrent
-  # streams. When this limit is reached, wait for existing streams to close
-  # before opening new ones.
-  #
-  # ## Raised by
-  #
-  # - `Session#open_stream`
-  # - `Client#new_stream`
-  #
-  # ```
-  # begin
-  #   stream = session.open_stream
-  # rescue ex : QUIC::StreamLimitExceeded
-  #   puts "Cannot open stream: #{ex.message}"
-  #   sleep 100.milliseconds
-  #   retry
-  # end
-  # ```
-  class StreamLimitExceeded < Error
-    # Creates a new `StreamLimitExceeded` exception.
-    #
-    # - *kind*: The stream type that hit the limit (`"bidirectional"` or `"unidirectional"`)
-    # - *limit*: The current stream limit (number of open streams of this type)
-    #
-    # ```
-    # raise QUIC::StreamLimitExceeded.new("bidirectional", 100_u64)
-    # ```
-    def initialize(kind : String, limit : UInt64)
-      super("Cannot open #{kind} stream: limit of #{limit} reached")
+    def initialize(@reason : CloseReason)
+      super(@reason.to_s, cause: @reason.cause)
+    end
+
+    # :nodoc:
+    def self.for(reason : CloseReason) : ConnectionError
+      reason.cause.is_a?(Ngtcp2::CertificateError) ? CertificateError.new(reason) : ConnectionError.new(reason)
     end
   end
 
-  # Raised when attempting to accept a connection from a closed server.
-  #
-  # ```
-  # begin
-  #   server.listen
-  # rescue QUIC::ServerClosed
-  #   puts "Server is no longer accepting connections"
-  # end
-  # ```
-  class ServerClosed < Error
-    # Creates a new `ServerClosed` exception.
-    #
-    # ```
-    # raise QUIC::ServerClosed.new
-    # ```
-    def initialize
-      super("Server is closed")
+  # The peer's certificate was not accepted: it is not trusted, expired, or
+  # for another name.
+  class CertificateError < ConnectionError
+  end
+
+  # The peer gave up sending on the stream (RESET_STREAM).
+  class StreamReset < Error
+    # The error code, whose meaning depends on the application protocol.
+    getter code : UInt64
+
+    def initialize(@code : UInt64)
+      super("The peer reset the stream with code #{@code}")
     end
   end
 
-  # Raised when attempting to use a `Client` after it has been explicitly closed.
-  #
-  # Calling `Client#close` disables automatic reconnection; subsequent calls
-  # such as `Client#new_stream` or `Client#send_datagram` raise this error.
-  #
-  # ```
-  # client.close
-  # begin
-  #   client.new_stream
-  # rescue QUIC::ConnectionClosed
-  #   puts "Client was already closed"
-  # end
-  # ```
-  class ConnectionClosed < Error
-    # Creates a new `ConnectionClosed` exception.
-    #
-    # ```
-    # raise QUIC::ConnectionClosed.new
-    # ```
-    def initialize
-      super("Client connection has been explicitly closed")
+  # The peer does not want to receive any more of the stream (STOP_SENDING).
+  class StopSending < Error
+    # The error code, whose meaning depends on the application protocol.
+    getter code : UInt64
+
+    def initialize(@code : UInt64)
+      super("The peer stopped reading the stream with code #{@code}")
     end
+  end
+
+  # The server did not accept the early data (0-RTT). Streams opened before the
+  # handshake was complete are gone, and whatever they were for has to be done
+  # again. See `Client#connect`.
+  class EarlyDataRejected < Error
+    def initialize(message = "The server rejected the early data")
+      super
+    end
+  end
+
+  # A datagram cannot be sent: it is too large, or the peer does not support
+  # them. See `Session#max_datagram_size`.
+  class DatagramError < Error
+  end
+
+  # The connection could not be moved to another path, and stays on the current
+  # one. See `Session#migrate`.
+  class MigrationError < Error
   end
 end

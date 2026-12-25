@@ -1,387 +1,480 @@
 module QUIC
-  class Session
-  end
-
-  # Represents a QUIC stream for bidirectional or unidirectional data transfer.
-  #
-  # `Stream` provides a full `IO` interface for reading and writing data over
-  # a QUIC connection. Streams are lightweight, multiplexed channels within
-  # a single QUIC connection, allowing many concurrent data transfers.
-  #
-  # ## Stream Types
-  #
-  # - **Bidirectional**: Both peers can send and receive data
-  # - **Unidirectional**: Only the initiator can send data
-  #
-  # ## IO Interface
-  #
-  # Stream inherits from `IO`, providing familiar methods:
-  # - `#write(data)`: Buffer data for sending
-  # - `#read(buffer)`: Read received data
-  # - `#flush`: Force buffered data to be sent immediately
-  # - `#close`: Gracefully close the stream (sends FIN)
-  # - `#puts`, `#gets`, `#<<`: Standard IO convenience methods
-  #
-  # ## Buffer Management
-  #
-  # Streams maintain separate read and write buffers:
-  # - **Write buffer**: Data written by the application is buffered until sent
-  # - **Read buffer**: Data received from the peer is buffered until read
-  # - **Send offset**: Tracks which portion of the write buffer has been sent
-  #
-  # ## Usage
+  # A stream of a `Session`: an ordered, reliable sequence of bytes in one or
+  # both directions. From `Session#open_stream` and `Session#accept_stream`.
   #
   # ```
-  # # Open a stream
+  # session = QUIC::Client.new(alpn: {"echo"}).connect("localhost", 4433)
   # stream = session.open_stream
-  #
-  # # Write data
-  # stream.write("GET / HTTP/1.1\r\n".to_slice)
-  # stream.write("Host: example.com\r\n\r\n".to_slice)
-  # stream.flush # Force send
-  #
-  # # Read response
-  # buffer = Bytes.new(4096)
-  # bytes_read = stream.read(buffer)
-  # response = String.new(buffer[0, bytes_read])
-  #
-  # # Close stream (sends FIN)
+  # stream << "Hello"
+  # stream.close_write
+  # stream.gets_to_end # => "Hello"
   # stream.close
-  #
-  # # Or close with error code
-  # stream.close(error_code: 0x010B_u64) # HTTP/3 REQUEST_CANCELLED
   # ```
+  #
+  # Written data is sent as soon as possible, without `#flush`. Both directions
+  # are independent, so one fiber can read while another writes. If several fibers
+  # read or write, the order of what they get or send is undefined.
+  #
+  # **Every stream has to be closed**, or else read to its end and, if it can be
+  # written, ended with `#close_write` or `#reset`. Until then it counts against
+  # the number of streams that the peer may open.
+  #
+  # Reading raises
+  #
+  # * `StreamReset` if the peer gave up. Data that was not read yet is lost.
+  # * `ConnectionError` if the connection ended before the stream did. Data that
+  #   was received can still be read before.
+  #
+  # Writing raises
+  #
+  # * `StopSending` if the peer does not want to know any more.
+  # * `ConnectionError` if the connection is over.
+  #
+  # and both raise `IO::TimeoutError` after `#read_timeout` or `#write_timeout`.
+  # That does no harm to the stream, except that part of the data may have been
+  # written.
   class Stream < IO
-    # The type of stream: bidirectional or unidirectional.
-    #
-    # In QUIC, stream types determine data flow direction:
-    # - `Bidirectional`: Both peers can send and receive on the stream
-    # - `Unidirectional`: Only the stream initiator can send data
-    #
-    # The stream type is determined when the stream is created and cannot change.
-    #
-    # ```
-    # stream = session.open_stream(QUIC::Stream::Kind::Unidirectional)
-    # stream.kind.unidirectional? # => true
-    # ```
-    enum Kind
-      # Both peers can send and receive data on this stream.
-      Bidirectional
-      # Only the stream initiator can send data.
-      Unidirectional
-    end
-
-    # The parent `Session` this stream belongs to.
-    #
-    # ```
-    # peer = stream.session.remote_address
-    # ```
+    # The ID, which is unique in the session, and the same for both sides.
+    getter id : Int64
     getter session : Session
 
-    # The unique stream ID assigned by QUIC.
-    #
-    # ```
-    # puts "Stream ##{stream.id}"
-    # ```
-    getter id : UInt64
+    # How long to wait for data. Nil, the default, means forever.
+    property read_timeout : Time::Span?
 
-    # The type of this stream (`Kind::Bidirectional` or `Kind::Unidirectional`).
-    #
-    # ```
-    # puts stream.kind
-    # ```
-    getter kind : Kind
+    # How long to wait until some of the data to write fits into the buffer. Nil,
+    # the default, means forever.
+    property write_timeout : Time::Span?
 
-    # Creates a new stream.
+    # How this stream shares the connection with others.
+    getter priority = Priority.new
+
+    # Whether something of the stream arrived before the handshake was complete
+    # (0-RTT), and so might be a replay. See `Config#early_data?`.
+    getter? early_data = false
+
+    # :nodoc:
     #
-    # Streams are typically created through `Session#open_stream` or
-    # `Client#new_stream` rather than constructed directly.
-    #
-    # - *session*: The parent session
-    # - *id*: The QUIC stream ID
-    # - *kind*: The stream type
-    #
-    # ```
-    # stream = QUIC::Stream.new(session, 0_u64, QUIC::Stream::Kind::Bidirectional)
-    # ```
-    def initialize(@session : Session, @id : UInt64, @kind : Kind)
-      @write_buffer = IO::Memory.new # Buffer for data to be sent
-      @read_buffer = IO::Memory.new  # Buffer for received data
-      @send_offset = 0               # Tracks how much of write buffer has been sent
-      @read_pos = 0                  # Tracks read position in read buffer
-      @fin_received = false          # Whether peer sent FIN (end of stream)
-      @fin_sent = false              # Whether we sent FIN
-      @closed = false                # Whether stream is closed
+    # Everything below, and all instance variables, are guarded by the lock of the
+    # session.
+    property queue : Scheduler::Queue = Scheduler::Queue::None
+
+    @incoming = ByteQueue.new
+    @readers = Waiters.new
+    @read_state = ReadState::Open
+    @end_received = false
+    @reset_code : UInt64?
+    # Bytes read for which the peer got no new credit yet.
+    @credit = 0
+
+    # What was not given to ngtcp2 yet.
+    @outgoing = ByteQueue.new
+    @writers = Waiters.new
+    @write_state = WriteState::Open
+    @stop_code : UInt64?
+    # Bytes in *outgoing*, or sent and not acknowledged.
+    @unacknowledged = 0_i64
+    @written = 0_i64
+    @end_sent = false
+    @end_sent_alone = false
+    @end_acknowledged = false
+    @blocked = false
+
+    @closed = false
+    # Whether ngtcp2 knows the stream. If not, there may be another one by now
+    # that has the same ID, after early data was rejected.
+    @attached = true
+    # Whether the peer waits for this stream to end to open another.
+    @counted : Bool
+    @accepted : Bool
+    # Whether the server rejected the early data that the stream was.
+    @rejected = false
+
+    private enum ReadState
+      Open
+      # All data was received, but maybe not read.
+      Received
+      # Read to the end, reset, or not wanted.
+      Done
     end
 
-    # Returns `true` if this is a bidirectional stream.
-    #
-    # Bidirectional streams allow both peers to send and receive data.
-    #
-    # ```
-    # stream = session.open_stream(:bidirectional)
-    # stream.bidirectional? # => true
-    # ```
+    private enum WriteState
+      Open
+      # The end was requested. There may be data left to send.
+      Ending
+      # Reset by either side.
+      Reset
+    end
+
+    # :nodoc:
+    def initialize(@session : Session, @id : Int64)
+      @counted = !local?
+      @accepted = local?
+      @read_state = ReadState::Done unless readable?
+      @write_state = WriteState::Reset unless writable?
+    end
+
+    # Whether this side opened the stream.
+    def local? : Bool
+      (@id & 1 == 1) == @session.server?
+    end
+
+    # Whether both sides can send.
     def bidirectional? : Bool
-      @kind == Kind::Bidirectional
+      kind.bidirectional?
     end
 
-    # Returns `true` if this is a unidirectional stream.
-    #
-    # Unidirectional streams only allow the initiator to send data.
-    #
-    # ```
-    # stream = session.open_stream(:unidirectional)
-    # stream.unidirectional? # => true
-    # ```
-    def unidirectional? : Bool
-      @kind == Kind::Unidirectional
+    def kind : StreamKind
+      @id & 2 == 0 ? StreamKind::Bidirectional : StreamKind::Unidirectional
     end
 
-    # Writes *slice* to the stream's send buffer.
-    #
-    # Data is buffered until `#flush` is called or the transport loop sends it.
-    # Implements Crystal's `IO#write`.
-    #
-    # Raises if the stream has already been finished with `#finish`.
-    #
-    # ```
-    # stream.write("Hello, QUIC!".to_slice)
-    # stream.flush
-    # ```
-    def write(slice : Bytes) : Nil
-      raise "Stream write finished" if @fin_sent
-      @write_buffer.write(slice)
-      nil
+    # Whether the stream has a direction from the peer to this side.
+    def readable? : Bool
+      bidirectional? || !local?
     end
 
-    # Flushes buffered write data, triggering immediate transmission via the session.
-    #
-    # Implements Crystal's `IO#flush`.
-    #
-    # ```
-    # stream.write("ping".to_slice)
-    # stream.flush
-    # ```
-    def flush : Nil
-      @session.send_stream_data
-      nil
+    # Whether the stream has a direction from this side to the peer.
+    def writable? : Bool
+      bidirectional? || local?
     end
 
-    # Marks the stream as finished for writing (schedules a FIN flag).
-    #
-    # After calling this, no more data can be written to the stream.
-    # For the standard `IO` interface, use `#close` instead.
-    #
-    # ```
-    # stream.write("final chunk".to_slice)
-    # stream.finish
-    # stream.flush
-    # ```
-    def finish
-      @fin_sent = true
+    # The code with which the peer reset its side of the stream, if it did.
+    def reset_code : UInt64?
+      @session.synchronize { @reset_code }
     end
 
-    # :nodoc:
-    # Returns `true` if there is buffered data or a FIN flag pending transmission.
-    #
-    # Used internally by `Session` to find streams that need packet generation.
-    #
-    # ```
-    # stream.write("hello".to_slice)
-    # stream.has_pending_data? # => true
-    # ```
-    def has_pending_data? : Bool
-      buffered_size = @write_buffer.tell
-      (@send_offset < buffered_size) || @fin_sent
+    # The code with which the peer asked this side to stop sending, if it did.
+    def stop_code : UInt64?
+      @session.synchronize { @stop_code }
     end
 
-    # :nodoc:
-    # Retrieves pending data to be handed to ngtcp2 for transmission.
-    #
-    # Used internally by `Session` to construct `STREAM` frames.
-    #
-    # - *max_size*: Maximum number of bytes to retrieve (default: `16384`)
-    #
-    # Returns `{Array(Ngtcp2::LibNgtcp2::Vec), Bool}` where the boolean indicates
-    # whether the FIN flag should be set on this chunk.
-    #
-    # ```
-    # vecs, fin = stream.get_send_data(max_size: 4096)
-    # ```
-    def get_send_data(max_size : Int32 = 16384) : {Array(Ngtcp2::LibNgtcp2::Vec), Bool}
-      return {[] of Ngtcp2::LibNgtcp2::Vec, false} unless has_pending_data?
-
-      buffered_size = @write_buffer.tell
-      available = buffered_size - @send_offset
-      to_send = Math.min(available, max_size).to_i
-
-      if to_send > 0
-        # Get slice of data from current send offset
-        all_data = @write_buffer.to_slice
-        data_slice = all_data[@send_offset, to_send]
-
-        # Use Ngtcp2::Vec to create the vector (eliminates direct pointer manipulation)
-        vecs = Ngtcp2::Vec.from_slices([data_slice])
-
-        # Check if this is the last chunk
-        fin = @fin_sent && (@send_offset + to_send >= buffered_size)
-        {vecs, fin}
-      elsif @fin_sent
-        # No data but FIN needs to be sent
-        {[] of Ngtcp2::LibNgtcp2::Vec, true}
-      else
-        {[] of Ngtcp2::LibNgtcp2::Vec, false}
-      end
-    end
-
-    # :nodoc:
-    # Commits sent data, advancing the send offset.
-    #
-    # Called internally after ngtcp2 accepts stream data for transmission.
-    # Once all buffered data has been sent, the write buffer is cleared.
-    #
-    # - *amount*: Number of bytes that were successfully sent
-    #
-    # ```
-    # stream.commit_send_data(data_written)
-    # ```
-    def commit_send_data(amount : Int64)
-      @send_offset += amount.to_i
-
-      buffered_size = @write_buffer.tell
-      # If all data sent, reset buffer to free memory
-      if @send_offset >= buffered_size
-        @write_buffer.clear
-        @write_buffer.rewind
-        @send_offset = 0
-      end
-    end
-
-    # :nodoc:
-    # Appends received data from the remote peer into the stream's read buffer.
-    #
-    # Called internally when `Session` receives a `STREAM` frame for this stream.
-    #
-    # - *data*: The received data bytes
-    # - *fin*: Whether the peer set the FIN flag (end of stream)
-    #
-    # ```
-    # stream.receive_data("hello".to_slice, fin: true)
-    # ```
-    def receive_data(data : Bytes, fin : Bool)
-      unless data.empty?
-        # Seek to end to append data (don't overwrite existing data)
-        @read_buffer.seek(0, IO::Seek::End)
-        @read_buffer.write(data)
-      end
-      @fin_received = fin
-    end
-
-    # Reads received data from the stream into *slice*.
-    #
-    # Implements Crystal's `IO#read`. Copies up to `slice.size` bytes from the
-    # read buffer and returns the number of bytes read, or `0` if no data is
-    # currently buffered.
-    #
-    # ```
-    # buf = Bytes.new(1024)
-    # bytes_read = stream.read(buf)
-    # puts String.new(buf[0, bytes_read]) if bytes_read > 0
-    # ```
-    def read(slice : Bytes) : Int32
-      available = available_to_read
-      return 0 if available == 0
-
-      to_read = Math.min(available, slice.size)
-      all_data = @read_buffer.to_slice
-      slice.copy_from(all_data[@read_pos, to_read])
-      @read_pos += to_read
-
-      # Compact buffer once fully consumed so long-lived streams don't grow unboundedly
-      if @read_pos >= @read_buffer.size
-        @read_buffer.clear
-        @read_pos = 0_i64
-      end
-
-      to_read
-    end
-
-    # Returns the number of unread bytes currently buffered on this stream.
-    #
-    # ```
-    # if stream.available_to_read > 0
-    #   buf = Bytes.new(stream.available_to_read)
-    #   stream.read(buf)
-    # end
-    # ```
-    def available_to_read : Int32
-      (@read_buffer.size - @read_pos).to_i
-    end
-
-    # Returns `true` if the peer has sent FIN and all buffered data has been read.
-    #
-    # ```
-    # until stream.finished_reading?
-    #   # read more data
-    # end
-    # ```
-    def finished_reading? : Bool
-      @fin_received && available_to_read == 0
-    end
-
-    # Returns `true` if `#finish` has been called and all buffered write data has been sent.
-    #
-    # ```
-    # stream.finish
-    # stream.flush
-    # puts "All sent!" if stream.finished_writing?
-    # ```
-    def finished_writing? : Bool
-      @fin_sent && @send_offset >= @write_buffer.tell
-    end
-
-    # Closes the stream (`IO` interface).
-    #
-    # If *error_code* is `0` (default), gracefully marks the write side finished
-    # by sending a FIN frame. If *error_code* is non-zero, aborts the stream by
-    # sending a `RESET_STREAM` frame with the specified application error code.
-    #
-    # Common HTTP/3 error codes:
-    # - `0x0100_u64`: `H3_NO_ERROR` (graceful shutdown)
-    # - `0x010B_u64`: `H3_REQUEST_CANCELLED`
-    # - `0x0102_u64`: `H3_INTERNAL_ERROR`
-    #
-    # ```
-    # # Graceful close (sends FIN)
-    # stream.close
-    #
-    # # Abort stream with an application error code (sends RESET_STREAM)
-    # stream.close(error_code: 0x010B_u64)
-    # ```
-    def close(error_code : UInt64 = 0) : Nil
-      return if @closed
-
-      if error_code > 0
-        # Send RESET_STREAM with application error code
-        @session.shutdown_stream_with_error(@id, error_code)
-      else
-        # Normal FIN closure
-        finish unless @fin_sent
-      end
-
-      @closed = true
-      nil
-    end
-
-    # Returns `true` if the stream has been closed or both sides have exchanged FIN.
-    #
-    # ```
-    # stream.close
-    # stream.closed? # => true
-    # ```
+    # Whether `#close` was called.
     def closed? : Bool
-      @closed || (@fin_sent && @fin_received)
+      @session.synchronize { @closed }
+    end
+
+    # Changes how this stream shares the connection with others. Takes effect
+    # with the next packet.
+    def priority=(priority : Priority) : Priority
+      @session.synchronize { @session.reprioritize(self) { @priority = priority } }
+      priority
+    end
+
+    # Waits for data, and reads as much as there is and fits into *slice*. Returns
+    # 0 at the end of the stream.
+    def read(slice : Bytes) : Int32
+      return 0 if slice.empty?
+      size = 0
+      wake = @session.synchronize do
+        next false unless wait_readable
+        size = @incoming.read(slice)
+        consumed(size)
+      end
+      @session.wake if wake
+      size
+    end
+
+    # Waits for data, and returns some of it without removing it from the stream.
+    # Empty at the end of the stream.
+    def peek : Bytes
+      @session.synchronize { wait_readable ? @incoming.first : Bytes.empty }
+    end
+
+    # Returns false at the end of the stream.
+    private def wait_readable : Bool
+      raise IO::Error.new("Stream cannot be read") unless readable?
+      deadline = nil
+      while @incoming.empty?
+        raise IO::Error.new("Closed stream") if @closed
+        @reset_code.try { |code| raise StreamReset.new(code) }
+        return false if @read_state.received?
+        raise IO::Error.new("Reading was stopped") if @read_state.done? && !@end_received
+        return false if @read_state.done?
+        check_connection
+        deadline ||= @read_timeout.try { |timeout| Time.instant + timeout }
+        @session.wait(@readers, deadline) || raise IO::TimeoutError.new("Read timed out")
+      end
+      true
+    end
+
+    # Accounts for *size* bytes that were read. Returns whether the session has
+    # something to send because of this.
+    private def consumed(size : Int32) : Bool
+      released = @incoming.empty? && @read_state.received? && finish_reading
+      @credit += size
+      threshold = @session.credit_threshold
+      worthwhile = @credit >= threshold && @attached && @read_state.open?
+      if worthwhile
+        @session.extend_stream_window(self, @credit)
+        @credit = 0
+      end
+      @session.credit(size) || worthwhile || released
+    end
+
+    # Copies *slice*, to be sent as soon as possible. Waits while
+    # `Config#send_buffer_size` bytes are not acknowledged by the peer.
+    def write(slice : Bytes) : Nil
+      raise IO::Error.new("Stream cannot be written") unless writable?
+      until slice.empty?
+        @session.synchronize do
+          room = wait_writable
+          size = Math.min(room, slice.size.to_i64).to_i32
+          @outgoing.push(slice[0, size])
+          @unacknowledged += size
+          @written += size
+          slice += size
+          @session.schedule(self)
+        end
+        @session.wake
+      end
+    end
+
+    # Returns how many bytes can be written.
+    private def wait_writable : Int64
+      deadline = nil
+      loop do
+        @stop_code.try { |code| raise StopSending.new(code) }
+        raise IO::Error.new("Closed stream") if @closed || @write_state.ending?
+        check_connection
+        raise IO::Error.new("Stream was reset") if @write_state.reset?
+        room = @session.config.send_buffer_size.to_i64 - @unacknowledged
+        return room if room > 0
+        deadline ||= @write_timeout.try { |timeout| Time.instant + timeout }
+        @session.wait(@writers, deadline) || raise IO::TimeoutError.new("Write timed out")
+      end
+    end
+
+    private def check_connection : Nil
+      raise EarlyDataRejected.new if @rejected
+      @session.check_open
+    end
+
+    # Does nothing: written data is sent without it.
+    def flush : Nil
+    end
+
+    # Ends this side of the stream (FIN) after the data written so far. The other
+    # side can still be read. Does nothing if this side has ended already.
+    def close_write : Nil
+      raise IO::Error.new("Stream cannot be written") unless writable?
+      @session.synchronize { finish_writing }
+      @session.wake
+    end
+
+    # Closes the stream in both directions. Data written before is still
+    # delivered, unless the session ends; see `Session#drain`. If the peer has not
+    # sent everything yet, it is asked to stop, with the code 0. To use another
+    # code, call `#stop_sending` before.
+    #
+    # Never blocks nor raises, and does nothing the second time.
+    def close : Nil
+      @session.synchronize do
+        return if @closed
+        @closed = true
+        finish_writing if writable?
+        abandon_reading(0_u64)
+        @readers.wake
+        @writers.wake
+      end
+      @session.wake
+    end
+
+    # Gives up sending (RESET_STREAM), and forgets data that was not sent yet. The
+    # peer gets *code*, whose meaning depends on the application protocol. Does
+    # not affect the other direction, and nothing at all if the peer has received
+    # everything, or asked to stop.
+    def reset(code : Int) : Nil
+      code = Session.check_code(code)
+      raise IO::Error.new("Stream cannot be written") unless writable?
+      @session.synchronize do
+        return if @write_state.reset? || @end_acknowledged
+        discard_outgoing
+        @session.connection?.try(&.shutdown_stream_write(@id, code)) if @attached
+      end
+      @session.wake
+    end
+
+    # Asks the peer to stop sending (STOP_SENDING), and forgets data that was not
+    # read yet. The peer gets *code*, whose meaning depends on the application
+    # protocol. Does not affect the other direction, and nothing at all if
+    # everything was received already.
+    def stop_sending(code : Int) : Nil
+      code = Session.check_code(code)
+      raise IO::Error.new("Stream cannot be read") unless readable?
+      @session.synchronize do
+        abandon_reading(code)
+        @readers.wake
+      end
+      @session.wake
+    end
+
+    private def finish_writing : Nil
+      return unless @write_state.open?
+      @write_state = WriteState::Ending
+      # Writers of other fibers cannot go on.
+      @writers.wake
+      @session.schedule(self)
+    end
+
+    private def abandon_reading(code : UInt64) : Nil
+      return if @read_state.done?
+      if @read_state.open? && @attached
+        @session.connection?.try(&.shutdown_stream_read(@id, code))
+      end
+      @session.credit(@incoming.bytesize)
+      @incoming.clear
+      finish_reading
+    end
+
+    # Returns whether the session has something to send because of this.
+    private def finish_reading : Bool
+      @end_received = true if @read_state.received?
+      @read_state = ReadState::Done
+      release
+    end
+
+    # Lets the peer open another stream if nobody needs this one any more, and
+    # returns whether it does.
+    private def release : Bool
+      return false if !@counted || !@accepted || @attached || !@read_state.done?
+      @counted = false
+      @session.allow_stream(kind)
+      true
+    end
+
+    private def discard_outgoing : Nil
+      @write_state = WriteState::Reset
+      @outgoing.clear
+      @unacknowledged = 0
+      @session.unschedule(self)
+      @writers.wake
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<QUIC::Stream " << @id << '>'
+    end
+
+    # The rest is for `Session`, which calls it with the lock held.
+
+    # :nodoc:
+    #
+    # Returns whether the session has something to send because of this.
+    def accept : Bool
+      @accepted = true
+      release
+    end
+
+    # :nodoc:
+    def receive(data : Bytes, fin : Bool, early : Bool) : Nil
+      @early_data ||= early
+      unless @read_state.open?
+        @session.credit(data.size)
+        return
+      end
+      @incoming.push(data)
+      @read_state = ReadState::Received if fin
+      finish_reading if fin && @incoming.empty?
+      @readers.wake
+    end
+
+    # :nodoc:
+    def receive_reset(code : UInt64) : Nil
+      return unless @read_state.open?
+      @reset_code = code
+      @session.credit(@incoming.bytesize)
+      @incoming.clear
+      finish_reading
+      @readers.wake
+    end
+
+    # :nodoc:
+    def receive_stop(code : UInt64) : Nil
+      return if @write_state.reset? || @end_acknowledged
+      @stop_code = code
+      discard_outgoing
+    end
+
+    # :nodoc:
+    def wanted_queue : Scheduler::Queue
+      if !@attached || @write_state.reset?
+        Scheduler::Queue::None
+      elsif !@outgoing.empty?
+        @blocked ? Scheduler::Queue::None : Scheduler::Queue::Data
+      elsif @write_state.ending? && !@end_sent
+        Scheduler::Queue::Ending
+      else
+        Scheduler::Queue::None
+      end
+    end
+
+    # :nodoc:
+    #
+    # The data to send next, and whether the stream ends after it.
+    def next_data : {Bytes, Bool}
+      data = @outgoing.first
+      {data, @write_state.ending? && data.size == @outgoing.bytesize}
+    end
+
+    # :nodoc:
+    #
+    # *size* bytes were given to ngtcp2, and the end of the stream if *fin*.
+    def sent(size : Int32, fin : Bool) : Nil
+      @outgoing.skip(size)
+      return unless fin
+      @end_sent = true
+      @end_sent_alone = size == 0
+    end
+
+    # :nodoc:
+    def blocked=(@blocked : Bool)
+      @session.schedule(self)
+    end
+
+    # :nodoc:
+    #
+    # The peer has *size* more bytes, which end at *offset*.
+    def acknowledge(offset : UInt64, size : UInt64) : Nil
+      return if @write_state.reset?
+      @unacknowledged -= size
+      if @end_sent && offset == @written
+        # If the end was sent by itself, so is its acknowledgement.
+        @end_acknowledged = true if !@end_sent_alone || size == 0
+      end
+      @writers.wake if @unacknowledged <= @session.config.send_buffer_size // 2
+    end
+
+    # :nodoc:
+    #
+    # Whether the peer has not acknowledged everything that was written.
+    def undelivered? : Bool
+      return false if @write_state.reset? || !@attached
+      @unacknowledged > 0 || (@write_state.ending? && !@end_acknowledged)
+    end
+
+    # :nodoc:
+    #
+    # ngtcp2 forgot the stream, because it is over in both directions, or because
+    # it was early data that the server *rejected*.
+    def detach(*, rejected : Bool = false) : Nil
+      @session.unschedule(self)
+      @attached = false
+      @rejected = rejected
+      @end_acknowledged = !rejected && !@write_state.reset?
+      @outgoing.clear
+      @unacknowledged = 0
+      release
+      @readers.wake
+      @writers.wake
+    end
+
+    # :nodoc:
+    #
+    # The connection is over. Data received can still be read.
+    def disconnect : Nil
+      @attached = false
+      @outgoing.clear
+      @unacknowledged = 0
+      @readers.wake
+      @writers.wake
     end
   end
 end

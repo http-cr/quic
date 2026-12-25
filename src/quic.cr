@@ -1,135 +1,54 @@
 require "log"
 require "socket"
-require "ngtcp2"
 require "openssl"
-
-# QUIC transport protocol implementation for Crystal.
-#
-# This shard provides a high-level interface for building QUIC clients and servers,
-# built on top of the ngtcp2 library. QUIC is a modern transport protocol that
-# provides multiplexed streams, built-in encryption, and connection migration.
-#
-# ## Features
-#
-# - **Client and Server**: Full support for both QUIC clients and servers
-# - **Multiplexed Streams**: Efficient concurrent data transfers over a single connection
-# - **Bidirectional and Unidirectional Streams**: Flexible data flow patterns
-# - **0-RTT Resumption**: Fast reconnection with session tickets
-# - **Connection Migration**: Seamlessly switch network paths (WiFi to cellular)
-# - **TLS 1.3 Integration**: Built-in encryption via OpenSSL
-# - **IO Interface**: Streams implement Crystal's `IO` for familiar read/write operations
-#
-# ## Dependencies
-#
-# - **libngtcp2** (>= 1.0.0): Core QUIC protocol implementation
-# - **libngtcp2_crypto_ossl**: OpenSSL-based crypto backend for ngtcp2
-# - **OpenSSL** (>= 1.1.1): TLS 1.3 support
-#
-# ## Quick Start - Client
-#
-# ```
-# require "quic"
-#
-# # Connect to a QUIC server
-# client = QUIC::Client.connect("example.com", 4433)
-#
-# # Open a bidirectional stream
-# stream = client.new_stream
-#
-# # Send a request
-# stream.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_slice)
-# stream.flush
-#
-# # Read response
-# buffer = Bytes.new(4096)
-# bytes_read = stream.read(buffer)
-# puts String.new(buffer[0, bytes_read])
-#
-# stream.close
-# client.close
-# ```
-#
-# ## Quick Start - Server
-#
-# ```
-# require "quic"
-#
-# # Create SSL context with certificate and key
-# ssl_context = OpenSSL::SSL::Context::Server.new
-# ssl_context.certificate_chain = "cert.pem"
-# ssl_context.private_key = "key.pem"
-#
-# # Create server with a stream handler block
-# server = QUIC::Server.new do |stream, _context|
-#   buffer = Bytes.new(4096)
-#   while (bytes_read = stream.read(buffer)) > 0
-#     stream.write(buffer[0, bytes_read])
-#   end
-#   stream.close
-# end
-#
-# server.bind("0.0.0.0", 4433, ssl_context)
-# server.listen
-# ```
-#
-# ## Architecture
-#
-# - `QUIC::Client` - High-level client interface with automatic reconnection
-# - `QUIC::Server` - High-level server interface with handler middleware
-# - `QUIC::Session` - Represents an active QUIC connection
-# - `QUIC::Stream` - Bidirectional or unidirectional data channel
-# - `QUIC::Endpoint` - UDP socket wrapper for QUIC transport
-# - `QUIC::SessionHandler` - Middleware pattern for processing sessions
-#
-# ## Further Reading
-#
-# See `Client`, `Server`, `Session`, and `Stream` class documentation for detailed
-# usage and examples.
-module QUIC
-  # The version of this QUIC shard.
-  VERSION = "1.0.0"
-
-  # QUIC protocol version 1 (RFC 9000).
-  PROTO_VER_V1 = Ngtcp2::LibNgtcp2::NGTCP2_PROTO_VER_V1
-
-  # Stream flag indicating FIN (end of stream).
-  WRITE_STREAM_FLAG_FIN = Ngtcp2::LibNgtcp2::WriteStreamFlag::Fin.value
-
-  # Reference instant for monotonic clock (used for ngtcp2 timestamps)
-  @@clock_reference = Time.instant
-
-  # Returns the current time in nanoseconds since module initialization.
-  #
-  # Provides monotonically increasing timestamps for ngtcp2's internal
-  # timing mechanisms. All QUIC connections use this shared time source.
-  #
-  # Returns nanoseconds as `UInt64`.
-  #
-  # ```
-  # start = QUIC.now_ns
-  # # ... perform QUIC transport operations ...
-  # elapsed_ns = QUIC.now_ns - start
-  # ```
-  def self.now_ns : UInt64
-    (Time.instant - @@clock_reference).total_nanoseconds.to_u64
-  end
-end
+require "ngtcp2"
+require "sync/mutex"
 
 require "./quic/errors"
+require "./quic/close_reason"
+require "./quic/priority"
+require "./quic/address_validation"
 require "./quic/config"
-require "./quic/timer"
+require "./quic/internal/endpoint"
+require "./quic/internal/receiver"
+require "./quic/internal/*"
+require "./quic/stream_kind"
 require "./quic/stream"
-require "./quic/path_info"
-require "./quic/session_ticket"
-require "./quic/client_config"
-require "./quic/connection_factory"
-require "./quic/endpoint"
-require "./quic/bound_endpoint"
-require "./quic/transport_loop"
-require "./quic/context"
-require "./quic/handler"
-require "./quic/session_handler"
 require "./quic/session"
 require "./quic/server"
 require "./quic/client"
-require "./quic/handlers/log_handler"
+
+# The QUIC transport protocol (RFC 9000): connections with many independent
+# streams, encrypted with TLS 1.3, over UDP.
+#
+# `Client#connect` and the handlers of a `Server` give you a `Session`, which is
+# one connection. It opens and accepts `Stream`s, each of which is an `IO`, and
+# exchanges unreliable datagrams.
+#
+# All methods of all classes can be called from any fiber, also in parallel,
+# unless they say otherwise. Methods that have to wait block the calling fiber
+# only.
+module QUIC
+  VERSION = {{ read_file("#{__DIR__}/../shard.yml").lines.find(&.starts_with?("version:")).split(":")[1].strip }}
+
+  Log = ::Log.for("quic")
+
+  # A certificate. See `Session#peer_certificate` and `Client.new`.
+  alias Certificate = Ngtcp2::Certificate
+
+  # What a client needs to resume a session. See `Session#session_ticket`.
+  alias SessionTicket = Ngtcp2::SessionTicket
+
+  # Limits a peer announced. See `Session#peer_transport_params`.
+  alias TransportParams = Ngtcp2::TransportParams
+
+  # Counters and round-trip times of a session. See `Session#stats`.
+  alias Stats = Ngtcp2::Stats
+
+  # Derives Retry tokens, address validation tokens and stateless reset tokens.
+  # See `Config#secret`.
+  alias TokenSecret = Ngtcp2::TokenSecret
+
+  # See `Config#congestion_control`.
+  alias CongestionControl = Ngtcp2::CongestionControl
+end

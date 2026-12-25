@@ -1,281 +1,163 @@
-require "time"
-
 module QUIC
-  # Low-level QUIC connection configuration.
-  #
-  # `Config` provides fine-grained control over QUIC connection parameters,
-  # including transport parameters, flow control limits, and protocol features.
-  # These settings are applied to the underlying ngtcp2 connection.
-  #
-  # ## When to Use
-  #
-  # - Use `Config` for low-level control over QUIC connection parameters
-  # - Use `ClientConfig` for high-level client configuration with convenience features
-  # - Most applications should use `ClientConfig` or the defaults provided by `Client`/`Server`
-  #
-  # ## Flow Control Defaults
-  #
-  # - Stream data limit (bidirectional/unidirectional): 1 MB per stream
-  # - Connection data limit: 10 MB total
-  # - Max concurrent streams: 100 bidirectional, 100 unidirectional
-  #
-  # ## Usage
+  # The settings of a `Client` or `Server`, which copies them when it is created.
   #
   # ```
-  # # Custom configuration with larger idle timeout and datagrams enabled
-  # config = QUIC::Config.new(
-  #   role: QUIC::Session::Role::Client,
-  #   max_idle_timeout: 60.seconds,
-  #   datagram_enabled: true,
-  #   max_datagram_frame_size: 1400_u64
-  # )
-  #
-  # session = QUIC::Session.new(
-  #   endpoint: endpoint,
-  #   remote_address: remote,
-  #   config: config
-  # )
+  # config = QUIC::Config.new
+  # config.idle_timeout = 1.minute
+  # config.max_streams_bidi = 1000
   # ```
+  #
+  # Values out of range raise `ArgumentError`.
   class Config
-    # Default idle timeout before connection is closed (30 seconds).
-    DEFAULT_IDLE_TIMEOUT = 30.seconds
+    private macro setting(name, type, default, condition = nil)
+      getter {{ name }} : {{ type }} = {{ default }}
 
-    # The role of the session (`Session::Role::Client` or `Session::Role::Server`).
-    #
-    # ```
-    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
-    # config.role.server? # => true
-    # ```
-    getter role : Session::Role
-
-    # Maximum time the connection can be idle before being closed (default: `30.seconds`).
-    #
-    # ```
-    # config = QUIC::Config.new(max_idle_timeout: 60.seconds)
-    # config.max_idle_timeout # => 00:01:00
-    # ```
-    getter max_idle_timeout : Time::Span
-
-    # Returns `true` if QUIC datagrams (RFC 9221) are enabled (default: `false`).
-    #
-    # ```
-    # config = QUIC::Config.new(datagram_enabled: true)
-    # config.datagram_enabled? # => true
-    # ```
-    getter? datagram_enabled : Bool
-
-    # Maximum size of QUIC datagram frames in bytes.
-    #
-    # Defaults to `0` when datagrams are disabled, or `1200` when `datagram_enabled` is `true`.
-    #
-    # ```
-    # config = QUIC::Config.new(datagram_enabled: true, max_datagram_frame_size: 1400_u64)
-    # config.max_datagram_frame_size # => 1400_u64
-    # ```
-    getter max_datagram_frame_size : UInt64
-
-    # Server's original destination Connection ID from the client's Initial packet.
-    #
-    # Used in transport parameters for server sessions.
-    #
-    # ```
-    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
-    # config.original_dcid = dcid_bytes
-    # ```
-    property original_dcid : Bytes?
-
-    # Server's destination Connection ID used when creating a server connection.
-    #
-    # ```
-    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
-    # config.server_dcid = client_scid_bytes
-    # ```
-    property server_dcid : Bytes?
-
-    # Server's source Connection ID used when creating a server connection.
-    #
-    # ```
-    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
-    # config.server_scid = server_scid_bytes
-    # ```
-    property server_scid : Bytes?
-
-    # QUIC version chosen by the client (used for server sessions).
-    #
-    # ```
-    # config = QUIC::Config.new(role: QUIC::Session::Role::Server)
-    # config.client_chosen_version = QUIC::PROTO_VER_V1
-    # ```
-    property client_chosen_version : UInt32?
-
-    # Custom PMTU (Path MTU) discovery probe sizes in bytes.
-    #
-    # If `nil`, ngtcp2 uses its default probe sizes.
-    #
-    # ```
-    # config = QUIC::Config.new
-    # config.pmtud_probes = [1280_u16, 1400_u16]
-    # ```
-    property pmtud_probes : Array(UInt16)?
-
-    # Disables PMTU discovery when `true` (default: `false`, PMTUD enabled).
-    #
-    # ```
-    # config = QUIC::Config.new(no_pmtud: true)
-    # config.no_pmtud? # => true
-    # ```
-    property? no_pmtud : Bool
-
-    # Burst size for the ngtcp2 glitch rate limiter.
-    #
-    # Limits rapid state changes to mitigate certain denial-of-service patterns.
-    #
-    # ```
-    # config = QUIC::Config.new
-    # config.glitch_ratelim_burst = 1000_u64
-    # ```
-    property glitch_ratelim_burst : UInt64?
-
-    # Rate for the ngtcp2 glitch rate limiter.
-    #
-    # ```
-    # config = QUIC::Config.new
-    # config.glitch_ratelim_rate = 100_u64
-    # ```
-    property glitch_ratelim_rate : UInt64?
-
-    # Enables or disables 0-RTT resumption for faster reconnection (default: `true`).
-    #
-    # ```
-    # config = QUIC::Config.new(zero_rtt_enabled: false)
-    # config.zero_rtt_enabled? # => false
-    # ```
-    property? zero_rtt_enabled : Bool
-
-    # Enables or disables connection migration across network paths (default: `true`).
-    #
-    # ```
-    # config = QUIC::Config.new(migration_enabled: false)
-    # config.migration_enabled? # => false
-    # ```
-    property? migration_enabled : Bool
-
-    # Creates a new QUIC configuration.
-    #
-    # - *role*: Session role (`Session::Role::Client` or `Session::Role::Server`), default: `Session::Role::Client`
-    # - *max_idle_timeout*: Idle timeout, default: `30.seconds`
-    # - *datagram_enabled*: Enable QUIC datagrams, default: `false`
-    # - *max_datagram_frame_size*: Max datagram size in bytes, default: `1200` if enabled, `0` otherwise
-    # - *original_dcid*: Server's original DCID (server only)
-    # - *server_dcid*: Server's DCID (server only)
-    # - *server_scid*: Server's SCID (server only)
-    # - *pmtud_probes*: Custom PMTU probe sizes
-    # - *no_pmtud*: Disable PMTUD, default: `false`
-    # - *glitch_ratelim_burst*: Glitch rate limiter burst size
-    # - *glitch_ratelim_rate*: Glitch rate limiter rate
-    # - *zero_rtt_enabled*: Enable 0-RTT resumption, default: `true`
-    # - *migration_enabled*: Enable connection migration, default: `true`
-    #
-    # Raises `ArgumentError` if *datagram_enabled* is `true` and *max_datagram_frame_size* is `0`.
-    #
-    # ```
-    # config = QUIC::Config.new(
-    #   role: QUIC::Session::Role::Client,
-    #   max_idle_timeout: 45.seconds,
-    #   datagram_enabled: true
-    # )
-    # ```
-    def initialize(*, role : Session::Role = Session::Role::Client,
-                   max_idle_timeout : Time::Span = DEFAULT_IDLE_TIMEOUT,
-                   datagram_enabled : Bool = false,
-                   max_datagram_frame_size : UInt64 = datagram_enabled ? 1_200_u64 : 0_u64,
-                   original_dcid : Bytes? = nil,
-                   server_dcid : Bytes? = nil,
-                   server_scid : Bytes? = nil,
-                   pmtud_probes : Array(UInt16)? = nil,
-                   no_pmtud : Bool = false,
-                   glitch_ratelim_burst : UInt64? = nil,
-                   glitch_ratelim_rate : UInt64? = nil,
-                   zero_rtt_enabled : Bool = true,
-                   migration_enabled : Bool = true)
-      if datagram_enabled && max_datagram_frame_size == 0
-        raise ArgumentError.new("max_datagram_frame_size must be > 0 when datagrams are enabled")
+      def {{ name }}=(value : {{ type }})
+        {% if condition %}
+          unless {{ condition }}
+            raise ArgumentError.new("{{ name }} out of range: #{value}")
+          end
+        {% end %}
+        @{{ name }} = value
       end
-
-      @role = role
-      @max_idle_timeout = max_idle_timeout
-      @datagram_enabled = datagram_enabled
-      @max_datagram_frame_size = datagram_enabled ? max_datagram_frame_size : 0_u64
-      @original_dcid = original_dcid
-      @server_dcid = server_dcid
-      @server_scid = server_scid
-      @pmtud_probes = pmtud_probes
-      @no_pmtud = no_pmtud
-      @glitch_ratelim_burst = glitch_ratelim_burst
-      @glitch_ratelim_rate = glitch_ratelim_rate
-      @zero_rtt_enabled = zero_rtt_enabled
-      @migration_enabled = migration_enabled
     end
 
-    # Applies this configuration to ngtcp2 settings and transport parameters.
-    #
-    # **IMPORTANT**: This method mutates the provided *settings* and *transport_params*
-    # objects in-place. It sets flow control limits, timeout values, and protocol features.
-    #
-    # ## Flow Control Values Set
-    #
-    # - Max bidirectional streams: 100
-    # - Max unidirectional streams: 100
-    # - Max stream data (bidirectional local): 1 MB (1,048,576 bytes)
-    # - Max stream data (bidirectional remote): 1 MB (1,048,576 bytes)
-    # - Max stream data (unidirectional): 1 MB (1,048,576 bytes)
-    # - Max connection data: 10 MB (10,485,760 bytes)
-    #
-    # - *settings*: ngtcp2 settings object to configure
-    # - *transport_params*: ngtcp2 transport parameters object to configure
-    #
-    # Used internally by `Session` during connection initialization.
-    #
-    # ```
-    # settings = Ngtcp2::Settings.new
-    # transport_params = Ngtcp2::TransportParams.new
-    # config = QUIC::Config.new(max_idle_timeout: 60.seconds)
-    # config.apply!(settings: settings, transport_params: transport_params)
-    # ```
-    def apply!(*, settings : Ngtcp2::Settings, transport_params : Ngtcp2::TransportParams)
-      transport_params
-        .max_idle_timeout(max_idle_timeout)
-        .max_datagram_frame_size(@max_datagram_frame_size)
-        .grease_quic_bit(false)
-        .max_streams_bidi(100_u64)
-        .max_streams_uni(100_u64)
-        .max_stream_data_bidi_local(1_048_576_u64)  # 1MB
-        .max_stream_data_bidi_remote(1_048_576_u64) # 1MB
-        .max_stream_data_uni(1_048_576_u64)         # 1MB
-        .max_data(10_485_760_u64)                   # 10MB
+    # How long a handshake may take, before the connection is given up.
+    setting handshake_timeout, Time::Span, 10.seconds, value.positive?
 
-      # Server CID configuration
-      if @role == Session::Role::Server && (dcid = @original_dcid)
-        cid = Ngtcp2::ConnectionID.new(dcid)
-        transport_params.original_dcid(cid)
-      else
-        # CRITICAL: For client connections, original_dcid_present MUST be 0
-        transport_params.clear_original_dcid
-      end
+    # How long nothing may be received, before the connection is given up. The
+    # peer has a say too: the shorter time counts. Nil means forever, so that a
+    # peer that vanished is noticed only when something is sent.
+    setting idle_timeout, Time::Span?, 30.seconds, value.nil? || value.positive?
 
-      # PMTUD configuration (V2)
-      settings.no_pmtud(@no_pmtud)
-      if probes = @pmtud_probes
-        settings.pmtud_probes(probes)
-      end
+    # Sends something when nothing was received for this long, which keeps the
+    # connection and the state of NATs alive. Should be less than half of the
+    # idle timeout. Nil, the default, lets idle connections end.
+    setting keep_alive_interval, Time::Span?, nil, value.nil? || value.positive?
 
-      # Glitch rate limiter configuration (V3)
-      if burst = @glitch_ratelim_burst
-        settings.glitch_ratelim_burst(burst)
+    # How long to wait for written data to arrive when a session is closed at
+    # the end of a block or of a server's handler.
+    setting drain_timeout, Time::Span, 5.seconds, !value.negative?
+
+    # How many bidirectional streams the peer may have open at a time. A stream
+    # counts until both sides are done with it, and the application read or
+    # closed it.
+    setting max_streams_bidi, Int32, 128, !value.negative?
+
+    # How many unidirectional streams the peer may have open at a time.
+    setting max_streams_uni, Int32, 128, !value.negative?
+
+    # How many bytes the peer may send on a stream before the application reads
+    # them. This is what an application that does not read costs per stream.
+    setting stream_window, Int32, 262_144, value.positive?
+
+    # How many bytes the peer may send on all streams together before the
+    # application reads them.
+    setting connection_window, Int32, 1_048_576, value.positive?
+
+    # While the application reads as fast as the peer sends, windows grow up to
+    # these sizes, so that they do not limit the throughput of long paths.
+    setting max_stream_window, Int32, 8_388_608, value.positive?
+
+    # :ditto:
+    setting max_connection_window, Int32, 16_777_216, value.positive?
+
+    # How many bytes of a stream are kept until the peer acknowledges them.
+    # `Stream#write` blocks when there are more. A stream cannot be faster than
+    # this per round trip.
+    setting send_buffer_size, Int32, 1_048_576, value.positive?
+
+    # Whether the peer may send datagrams (RFC 9221).
+    property? datagrams : Bool = true
+
+    # How many received datagrams wait for `Session#receive_datagram`, before the
+    # oldest are dropped.
+    setting datagram_receive_queue, Int32, 256, value.positive?
+
+    # How many datagrams wait to be sent, before `Session#send_datagram` blocks.
+    setting datagram_send_queue, Int32, 64, value.positive?
+
+    # The largest UDP payload to send. The default fits Ethernet with IPv6. A
+    # connection starts with 1200 bytes and probes for more.
+    setting max_udp_payload_size, Int32, 1452, 1200 <= value <= 65_527
+
+    setting congestion_control, CongestionControl, CongestionControl::Cubic
+
+    # The size of the kernel's buffers of each socket. The kernel may allow less.
+    setting socket_buffer_size, Int32, 4_194_304, value.positive?
+
+    # How many received packets wait for a session that is busy, before more are
+    # dropped, which makes the peer slow down.
+    setting packet_queue, Int32, 1024, value.positive?
+
+    # For clients: the QUIC versions to use, best first. The first is tried
+    # first. Servers speak versions 1 and 2 always.
+    getter versions : Array(UInt32) = [Ngtcp2::QUIC_V1]
+
+    # For servers: how many connections there may be. More are refused.
+    setting max_connections, Int32, 10_000, value.positive?
+
+    # For servers: how many handshakes may be in progress before clients have to
+    # prove their address, with `AddressValidation::UnderLoad`.
+    setting handshake_limit, Int32, 200, !value.negative?
+
+    # For servers: when to make clients prove their address.
+    setting address_validation, AddressValidation, AddressValidation::UnderLoad
+
+    # For servers: whether clients that come back may send data before the
+    # handshake is complete (0-RTT). **An attacker can send such data again**, to
+    # this server and to others with the same ticket keys. OpenSSL accepts each
+    # ticket only once per process, but that does not help after a restart or
+    # with several processes. So act on it only if it does no harm to do so
+    # twice; `Stream#early_data?` tells.
+    property? early_data : Bool = false
+
+    # For servers: keys for the tokens that the server hands out. Random by
+    # default. Set it to one that stays the same over restarts, and all clients
+    # of the previous process are told at once that their connections are gone,
+    # rather than having to time out. Keep it confidential.
+    property secret : TokenSecret = TokenSecret.random
+
+    def versions=(value : Enumerable(UInt32))
+      versions = value.to_a
+      raise ArgumentError.new("No QUIC versions") if versions.empty?
+      versions.each_with_index do |version, index|
+        # A reserved version exercises version negotiation.
+        next if Ngtcp2.supported_version?(version) || (index == 0 && versions.size > 1 && Ngtcp2.reserved_version?(version))
+        raise ArgumentError.new("Unsupported QUIC version: 0x#{version.to_s(16)}")
       end
-      if rate = @glitch_ratelim_rate
-        settings.glitch_ratelim_rate(rate)
+      @versions = versions
+      value
+    end
+
+    # :nodoc:
+    def settings : Ngtcp2::Settings
+      settings = Ngtcp2::Settings.new
+      settings.handshake_timeout = handshake_timeout
+      settings.max_tx_udp_payload_size = max_udp_payload_size
+      settings.congestion_control = congestion_control
+      settings.max_window = Math.max(max_connection_window, connection_window)
+      settings.max_stream_window = Math.max(max_stream_window, stream_window)
+      # The defaults of ngtcp2 stop at the size of Ethernet.
+      if max_udp_payload_size > 1452
+        settings.pmtud_probes = [1452, max_udp_payload_size // 2, max_udp_payload_size].uniq.select(&.> 1200).sort!
       end
+      settings
+    end
+
+    # :nodoc:
+    def transport_params : Ngtcp2::TransportParams
+      params = Ngtcp2::TransportParams.new
+      params.initial_max_data = connection_window
+      params.initial_max_stream_data_bidi_local = stream_window
+      params.initial_max_stream_data_bidi_remote = stream_window
+      params.initial_max_stream_data_uni = stream_window
+      params.initial_max_streams_bidi = max_streams_bidi
+      params.initial_max_streams_uni = max_streams_uni
+      params.max_idle_timeout = idle_timeout
+      params.active_connection_id_limit = 8
+      params.max_datagram_frame_size = datagrams? ? 65_535 : 0
+      params
     end
   end
 end

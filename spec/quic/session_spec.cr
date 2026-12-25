@@ -1,527 +1,433 @@
-require "spec"
 require "../spec_helper"
-require "socket"
-require "./support/endpoint_helpers_spec"
+
+private alias Outcome = Exception | QUIC::Stream | Bytes | UInt8 | QUIC::CloseReason | Bool | Nil
 
 describe QUIC::Session do
-  it "initializes with default settings and transport params" do
-    endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-    begin
-      endpoint.start
-
-      remote = Socket::IPAddress.new("127.0.0.1", 4433)
-      session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-      # Verify session is initialized but not started
-      session.started?.should be_false
-      # Note: Settings and transport params are now internal implementation details
-      # hidden by the FFI wrapper layer. Observable behavior is tested through
-      # integration tests.
-    ensure
-      endpoint.try &.close
-    end
-  end
-
-  it "queues datagrams for transmission" do
-    endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-    begin
-      endpoint.start
-
-      remote = Socket::IPAddress.new("127.0.0.1", 4433)
-      session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-      payload_one = Bytes[0x01_u8, 0x02_u8]
-      payload_two = Bytes[0xFF_u8]
-
-      session.queue_datagram(payload_one)
-      session.queue_datagram(payload_two)
-
-      queued = session.dequeue_datagrams
-      queued.should eq [payload_one, payload_two]
-      session.dequeue_datagrams.empty?.should be_true
-    ensure
-      endpoint.try &.close
-    end
-  end
-
-  it "starts successfully with TLS context" do
-    endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-    begin
-      endpoint.start
-
-      remote = Socket::IPAddress.new("127.0.0.1", 4433)
-      ssl_ctx = OpenSSL::SSL::Context::Client.new
-      ssl_ctx.verify_mode = OpenSSL::SSL::VerifyMode::NONE
-      ssl_ctx.alpn_protocols = ["h3"]
-      session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, ssl_context: ssl_ctx, auto_start_transport: false)
-
-      # Verify session started successfully
-      session.started?.should be_true
-      # Note: Path building is now internal to ConnectionFactory,
-      # no longer calls endpoint.build_path
-
-      session.close
-    ensure
-      endpoint.try &.close
-    end
-  end
-
-  describe "callback handlers" do
-    it "on_handshake_completed sets handshake_completed flag" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        session.handshake_completed?.should be_false
-        session.on_handshake_completed
-        session.handshake_completed?.should be_true
-      ensure
-        endpoint.try &.close
+  describe "#accept_stream" do
+    it "returns streams that were opened before anybody asked" do
+      with_sessions do |client, server|
+        5.times { |index| client.open_stream(:unidirectional, &.<<(index)) }
+        client.drain(LIMIT).should be_true
+        Array.new(5) { server.accept_stream(LIMIT).try(&.gets_to_end) }.sort_by!(&.to_s).should eq %w(0 1 2 3 4)
       end
     end
 
-    it "on_recv_stream_data creates stream for remote-initiated bidirectional stream" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        config = QUIC::Config.new(role: QUIC::Session::Role::Client)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, config: config)
-
-        # Server-initiated bidirectional stream (bit 0 = 1 for server, bit 1 = 0 for bidirectional)
-        # Stream ID = 1 (0b01)
-        stream_id = 1_i64
-        data = "Hello QUIC".to_slice
-        fin = false
-
-        session.streams.size.should eq(0)
-        session.on_recv_stream_data(stream_id, data, fin)
-
-        session.streams.size.should eq(1)
-        stream = session.streams[stream_id.to_u64]?
-        stream.should_not be_nil
-        stream.try(&.kind).should eq(QUIC::Stream::Kind::Bidirectional)
-        stream.try(&.available_to_read).should eq(data.size)
-      ensure
-        endpoint.try &.close
+    it "returns nil when the connection is over, after streams that came before" do
+      with_sessions do |client, server|
+        client.open_stream(:unidirectional, &.<<("last words"))
+        client.drain(LIMIT)
+        client.close
+        server.wait_closed(LIMIT)
+        server.accept_stream.try(&.gets_to_end).should eq "last words"
+        server.accept_stream.should be_nil
       end
     end
 
-    it "on_recv_stream_data creates stream for remote-initiated unidirectional stream" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        config = QUIC::Config.new(role: QUIC::Session::Role::Client)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, config: config)
+    it "times out" do
+      with_sessions do |_, server|
+        expect_raises(IO::TimeoutError) { server.accept_stream(1.millisecond) }
+      end
+    end
+  end
 
-        # Server-initiated unidirectional stream (bit 0 = 1 for server, bit 1 = 1 for unidirectional)
-        # Stream ID = 3 (0b11)
-        stream_id = 3_i64
-        data = "Unidirectional data".to_slice
-        fin = false
+  describe "#open_stream" do
+    it "waits while the limit is reached, and goes on when streams are closed" do
+      config = QUIC::Config.new
+      config.max_streams_bidi = 2
+      with_sessions(server_config: config) do |client, server|
+        pairs = Array.new(2) { stream_pair(client, server) }
+        client.open_stream?.should be_nil
+        expect_raises(IO::TimeoutError) { client.open_stream(timeout: 1.millisecond) }
+        # The other kind has its own limit.
+        client.open_stream(:unidirectional).close
 
-        session.streams.size.should eq(0)
-        session.on_recv_stream_data(stream_id, data, fin)
-
-        session.streams.size.should eq(1)
-        stream = session.streams[stream_id.to_u64]?
-        stream.should_not be_nil
-        stream.try(&.kind).should eq(QUIC::Stream::Kind::Unidirectional)
-      ensure
-        endpoint.try &.close
+        opener = in_fiber { client.open_stream }
+        # Closing one side is not enough.
+        pairs[0][0].close
+        pairs[0][1].gets_to_end
+        client.open_stream?.should be_nil
+        pairs[0][1].close
+        receive(opener).should be_a(QUIC::Stream)
       end
     end
 
-    it "on_recv_stream_data delivers data to existing stream" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        config = QUIC::Config.new(role: QUIC::Session::Role::Client)
-        ssl_ctx = OpenSSL::SSL::Context::Client.new
-        ssl_ctx.verify_mode = OpenSSL::SSL::VerifyMode::NONE
-        ssl_ctx.alpn_protocols = ["h3"]
+    it "does not count streams as closed that the application did not take" do
+      config = QUIC::Config.new
+      config.max_streams_uni = 3
+      with_sessions(server_config: config) do |client, server|
+        3.times { client.open_stream(:unidirectional, &.close) }
+        client.drain(LIMIT)
+        client.open_stream?(:unidirectional).should be_nil
+        server.accept_stream(LIMIT).try(&.gets_to_end).should eq ""
+        client.open_stream(:unidirectional, timeout: LIMIT).close
+      end
+    end
 
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, config: config, ssl_context: ssl_ctx, auto_start_transport: false)
+    it "closes the stream after the block, or resets it" do
+      with_sessions do |client, server|
+        client.open_stream(&.<<("x")).should be_a(QUIC::Stream)
+        server.accept_stream(LIMIT).try(&.gets_to_end).should eq "x"
 
-        # Send data to stream (on_recv_stream_data will create it if it doesn't exist)
-        stream_id = 1_i64
-        data1 = "First chunk".to_slice
-        data2 = "Second chunk".to_slice
-
-        session.on_recv_stream_data(stream_id, data1, false)
-        stream = session.streams[stream_id.to_u64]?
-        stream.should_not be_nil
-        if verified_stream = stream
-          verified_stream.available_to_read.should eq(data1.size)
+        expect_raises(ArgumentError, "oops") do
+          client.open_stream(error_code: 5) do |stream|
+            stream << "y"
+            raise ArgumentError.new("oops")
+          end
         end
-
-        session.on_recv_stream_data(stream_id, data2, false)
-        stream = session.streams[stream_id.to_u64]?
-        stream.should_not be_nil
-        if verified_stream = stream
-          verified_stream.available_to_read.should eq(data1.size + data2.size)
-        end
-
-        session.close
-      ensure
-        endpoint.try &.close
+        stream = server.accept_stream(LIMIT).should_not be_nil
+        expect_raises(QUIC::StreamReset) { stream.gets_to_end }.code.should eq 5
       end
     end
 
-    it "on_recv_stream_data handles FIN flag" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        config = QUIC::Config.new(role: QUIC::Session::Role::Client)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, config: config)
+    it "opens thousands of streams, one after the other and at the same time" do
+      with_server(ECHO) do |port|
+        Fixtures.client.connect("127.0.0.1", port) do |session|
+          2_000.times do |index|
+            session.open_stream do |stream|
+              stream << index
+              stream.close_write
+              stream.gets_to_end.should eq index.to_s
+            end
+          end
 
-        stream_id = 1_i64
-        data = "Final data".to_slice
-        fin = true
-
-        session.on_recv_stream_data(stream_id, data, fin)
-
-        stream = session.streams[stream_id.to_u64]?
-        stream.should_not be_nil
-
-        # FIN received but data not yet read - not finished reading
-        stream.try(&.finished_reading?).should be_false
-
-        # Read all the data
-        buffer = Bytes.new(data.size)
-        stream.try(&.read(buffer))
-
-        # Now finished reading (FIN received and all data read)
-        stream.try(&.finished_reading?).should be_true
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "on_stream_close removes stream from hash" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Create a stream via on_recv_stream_data (simulates receiving data from remote)
-        stream_id = 4_i64
-        session.on_recv_stream_data(stream_id, "test".to_slice, false)
-
-        session.streams.size.should eq(1)
-
-        # Close the stream
-        session.on_stream_close(stream_id, 0_u64)
-
-        session.streams.size.should eq(0)
-        session.streams[stream_id.to_u64]?.should be_nil
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "on_stream_close with error code" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Create stream via on_recv_stream_data
-        stream_id = 8_i64
-        session.on_recv_stream_data(stream_id, "test".to_slice, false)
-
-        # Close with error code
-        error_code = 42_u64
-        session.on_stream_close(stream_id, error_code)
-
-        session.streams[stream_id.to_u64]?.should be_nil
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "on_acked_stream_data_offset doesn't crash" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Should not crash
-        session.on_acked_stream_data_offset(0_i64, 0_u64, 100_u64)
-      ensure
-        endpoint.try &.close
-      end
-    end
-  end
-
-  describe "next_stream_id (tested indirectly through open_stream)" do
-    it "generates correct stream IDs for client unidirectional streams" do
-      next unless QUICIntegrationHelpers.certificates_available?
-
-      ctx = QUICIntegrationHelpers::TestContext.new
-
-      # Wait for handshake to complete
-      ctx.run_loop(iterations: 200, timeout: 3.seconds) do |context, _|
-        if context.client_session.handshake_completed?
-          :break
+          results = Channel(Bool).new
+          1_000.times do |index|
+            spawn do
+              session.open_stream do |stream|
+                data = random_bytes(3_000, index)
+                stream.write(data)
+                stream.close_write
+                results.send(stream.getb_to_end == data)
+              end
+            rescue
+              results.send(false)
+            end
+          end
+          Array.new(1_000) { receive(results) }.count(false).should eq 0
+          session.stream_count.should be <= 128
         end
       end
+    end
+  end
 
-      # Handshake must complete before we can open streams
-      ctx.client_session.handshake_completed?.should be_true
-
-      # Client unidirectional: initiator=0, direction=1 → bit pattern 0bXXXX10
-      stream1 = ctx.client_session.open_stream(:unidirectional)
-      stream2 = ctx.client_session.open_stream(:unidirectional)
-      stream3 = ctx.client_session.open_stream(:unidirectional)
-
-      # Verify bit 0 = 0 (client-initiated) and bit 1 = 1 (unidirectional)
-      (stream1.id & 0x1).should eq(0) # Client-initiated
-      (stream1.id & 0x2).should eq(2) # Unidirectional
-      (stream2.id & 0x1).should eq(0)
-      (stream2.id & 0x2).should eq(2)
-      (stream3.id & 0x1).should eq(0)
-      (stream3.id & 0x2).should eq(2)
-
-      # Verify IDs are increasing
-      stream2.id.should be > stream1.id
-      stream3.id.should be > stream2.id
-
-      ctx.close
+  describe "#send_datagram" do
+    it "sends datagrams in both directions" do
+      with_sessions do |client, server|
+        client.send_datagram("ping".to_slice)
+        server.receive_datagram(LIMIT).should eq "ping".to_slice
+        server.send_datagram?("pong".to_slice).should be_true
+        client.receive_datagram(LIMIT).should eq "pong".to_slice
+        largest = client.max_datagram_size.should_not be_nil
+        largest.should be > 1100
+        client.send_datagram(Bytes.new(largest, 1))
+        server.receive_datagram(LIMIT).should eq Bytes.new(largest, 1)
+      end
     end
 
-    it "generates correct stream IDs for server unidirectional streams" do
-      next unless QUICIntegrationHelpers.certificates_available?
+    it "raises if the datagram is too large" do
+      with_sessions do |client, _|
+        expect_raises(QUIC::DatagramError, "too large") { client.send_datagram(Bytes.new(65_000)) }
+      end
+    end
 
-      ctx = QUICIntegrationHelpers::TestContext.new
+    it "raises if the peer does not support datagrams" do
+      config = QUIC::Config.new
+      config.datagrams = false
+      with_sessions(client_config: config) do |client, server|
+        server.max_datagram_size.should be_nil
+        server.peer_transport_params.try(&.max_datagram_frame_size).should eq 0
+        expect_raises(QUIC::DatagramError, "does not support") { server.send_datagram(Bytes[1]) }
+        client.send_datagram(Bytes[1])
+      end
+    end
 
-      # Wait for handshake to complete
-      server_handshake_complete = false
-      ctx.run_loop(iterations: 200, timeout: 3.seconds) do |context, _|
-        if srv = context.server_session
-          if srv.handshake_completed?
-            server_handshake_complete = true
-            :break
+    it "waits when too many are queued" do
+      config = QUIC::Config.new
+      config.datagram_send_queue = 2
+      session = Fixtures.idle_session(config)
+      # Without a driver, nothing leaves the queue.
+      with_sessions(client_config: config) do |client, server|
+        client.synchronize do
+          2.times { client.@queued_datagrams.push(Bytes[1]) }
+        end
+        client.send_datagram?(Bytes[2]).should be_false
+        sender = in_fiber { client.send_datagram(Bytes[3]) }
+        client.wake
+        receive(sender).should be_nil
+        Array.new(3) { server.receive_datagram(LIMIT) }.should eq [Bytes[1], Bytes[1], Bytes[3]]
+      end
+      session.closed?.should be_false
+    end
+  end
+
+  describe "#receive_datagram" do
+    it "drops the oldest when the application is slow, and counts them" do
+      config = QUIC::Config.new
+      config.datagram_receive_queue = 3
+      with_sessions(server_config: config) do |client, server|
+        10_u8.times { |index| client.send_datagram(Bytes[index]) }
+        eventually { server.dropped_datagrams == 7 }
+        Array.new(3) { server.receive_datagram(LIMIT) }.should eq [Bytes[7], Bytes[8], Bytes[9]]
+        expect_raises(IO::TimeoutError) { server.receive_datagram(1.millisecond) }
+      end
+    end
+
+    it "returns nil when the connection is over" do
+      with_sessions do |client, server|
+        receiver = in_fiber { server.receive_datagram }
+        client.close
+        receive(receiver).should be_nil
+      end
+    end
+  end
+
+  describe "#close" do
+    it "tells the peer the code and reason" do
+      with_sessions do |client, server|
+        client.close(99, "bye")
+        reason = server.wait_closed(LIMIT)
+        reason.kind.remote?.should be_true
+        reason.application?.should be_true
+        reason.code.should eq 99
+        reason.message.should eq "bye"
+        reason.graceful?.should be_true
+        reason.to_s.should eq "The peer closed the connection: Application error 0x63: bye"
+
+        reason = client.close_reason.should_not be_nil
+        reason.kind.local?.should be_true
+        reason.code.should eq 99
+      end
+    end
+
+    it "wakes everyone on both sides" do
+      with_sessions do |client, server|
+        waiting = [] of Channel(Outcome)
+        client_pairs = {stream_pair(client, server), stream_pair(client, server)}
+        server_pairs = {stream_pair(server, client), stream_pair(server, client)}
+        {
+          {client, client_pairs[0][0], server_pairs[0][1]},
+          {server, server_pairs[1][0], client_pairs[1][1]},
+        }.each do |session, local, remote|
+          session.@config.@max_streams_bidi.times { session.open_stream? }
+          waiting << in_fiber { local.read_byte.as(Outcome) }
+          waiting << in_fiber { remote.write(Bytes.new(10_000_000)).as(Outcome) }
+          waiting << in_fiber { session.open_stream.as(Outcome) }
+          waiting << in_fiber { session.drain(1.hour).as(Outcome) }
+          waiting << in_fiber { session.accept_stream.as(Outcome) }
+          waiting << in_fiber { session.receive_datagram.as(Outcome) }
+          waiting << in_fiber { session.wait_closed.as(Outcome) }
+        end
+        {client, server}.each { |session| eventually { session.synchronize { !session.@openers.empty? && !session.@acceptors.empty? } } }
+        server.close(7)
+        results = waiting.map { |channel| receive(channel) }
+        results.each_slice(7) do |(read, write, open, drain, accept, datagram, closed)|
+          {read, write, open}.each { |error| error.should(be_a(QUIC::ConnectionError)).reason.code.should eq 7 }
+          drain.should be_false
+          accept.should be_nil
+          datagram.should be_nil
+          closed.should be_a(QUIC::CloseReason)
+        end
+      end
+    end
+
+    it "can be called by many fibers at once, and later" do
+      with_sessions do |client, server|
+        closers = Array.new(10) { |index| in_fiber { (index.even? ? client : server).close(index) } }
+        closers.each { |closer| receive(closer).should be_nil }
+        client.close
+        client.closed?.should be_true
+        expect_raises(QUIC::ConnectionError) { client.open_stream }
+        expect_raises(QUIC::ConnectionError) { client.send_datagram(Bytes[1]) }
+        client.max_datagram_size.should be_nil
+        client.stats.should_not be_nil
+      end
+    end
+
+    it "loses data without drain, and does not with it" do
+      with_sessions do |client, server|
+        stream = client.open_stream
+        data = random_bytes(3_000_000)
+        spawn { stream.write(data); stream.close }
+        remote = server.accept_stream(LIMIT).should_not be_nil
+        reader = in_fiber { remote.getb_to_end }
+        eventually { stream.closed? }
+        client.close(drain: LIMIT)
+        receive(reader).should eq data
+      end
+    end
+
+    it "lets data that arrived be read" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        local << "partial"
+        client.drain(LIMIT)
+        client.close
+        server.wait_closed(LIMIT)
+        remote.read_string(7).should eq "partial"
+        # It is not complete, and must not look like it.
+        expect_raises(QUIC::ConnectionError) { remote.read_byte }
+      end
+    end
+  end
+
+  describe "#drain" do
+    it "gives up after the timeout" do
+      config = QUIC::Config.new
+      config.stream_window = config.max_stream_window = 1000
+      with_sessions(server_config: config) do |client, _|
+        client.open_stream.write(Bytes.new(2000))
+        client.drain(5.milliseconds).should be_false
+      end
+    end
+
+    it "does not wait for streams that are reset" do
+      with_sessions do |client, server|
+        local, _ = stream_pair(client, server)
+        local.write(Bytes.new(1_000_000))
+        local.reset(0)
+        client.drain(LIMIT).should be_true
+      end
+    end
+  end
+
+  it "ends when nothing is heard of the peer, and wakes everyone" do
+    config = QUIC::Config.new
+    config.idle_timeout = 300.milliseconds
+    with_server(ECHO, config) do |port, server|
+      Network.open(port) do |network|
+        session = Fixtures.client.connect("127.0.0.1", network.port)
+        stream = session.open_stream
+        stream << "x"
+        stream.read_char.should eq 'x'
+        reader = in_fiber { stream.read_byte }
+        network.drop = ->(_client : Bool, _data : Bytes) { true }
+        error = receive(reader).should be_a(QUIC::ConnectionError)
+        error.reason.kind.idle_timeout?.should be_true
+        error.reason.code.should be_nil
+        eventually { server.sessions.empty? }
+      end
+    end
+  end
+
+  it "is kept alive if asked to" do
+    config = QUIC::Config.new
+    config.idle_timeout = 200.milliseconds
+    config.keep_alive_interval = 50.milliseconds
+    with_sessions(client_config: config) do |client, server|
+      expect_raises(IO::TimeoutError) { client.wait_closed(500.milliseconds) }
+      stream_pair(client, server)
+    end
+  end
+
+  it "updates keys" do
+    with_sessions do |client, server|
+      local, remote = stream_pair(client, server)
+      {client, server}.each do |session|
+        eventually do
+          session.update_keys
+          true
+        rescue QUIC::Error
+          # Too early after the handshake or the last time.
+          false
+        end
+        local << "x"
+        remote.read_char.should eq 'x'
+        remote << "y"
+        local.read_char.should eq 'y'
+      end
+      expect_raises(QUIC::Error, "cannot be updated") { 2.times { client.update_keys } }
+    end
+  end
+
+  it "describes the connection" do
+    with_sessions do |client, server|
+      client.alpn.should eq "spec"
+      server.alpn.should eq "spec"
+      client.server?.should be_false
+      server.server?.should be_true
+      client.server_name.should eq "127.0.0.1"
+      server.server_name.should be_nil
+      client.peer_certificate.should eq Fixtures.certificate("server")
+      server.peer_certificate.should be_nil
+      client.remote_address.should eq server.local_address
+      client.local_address.should eq server.remote_address
+      client.peer_transport_params.try(&.initial_max_streams_bidi).should eq 128
+      client.established?.should be_true
+      client.early_data_status.not_offered?.should be_true
+      client.stats.try(&.packets_sent).should_not eq 0
+      client.inspect.should contain("client")
+    end
+  end
+
+  describe "#migrate" do
+    it "moves the connection to another port, and leaves no socket behind" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        old = client.local_address
+        client.migrate
+        client.local_address.should_not eq old
+        client.@endpoint.as(QUIC::ClientEndpoint).@links.size.should eq 1
+        local << "x"
+        remote.read_char.should eq 'x'
+        eventually { server.remote_address == client.local_address }
+      end
+    end
+
+    it "moves the connection to a given address" do
+      with_sessions do |client, server|
+        stream_pair(client, server)
+        probe = UDPSocket.new
+        probe.bind("127.0.0.1", 0)
+        address = probe.local_address
+        probe.close
+        client.migrate(address)
+        client.local_address.should eq address
+      end
+    end
+
+    it "stays if the new path does not work" do
+      with_server(ECHO) do |port|
+        Network.open(port) do |network|
+          Fixtures.client.connect("127.0.0.1", network.port) do |session|
+            stream = session.open_stream
+            stream << "x"
+            stream.read_char.should eq 'x'
+            old = session.local_address
+            network.only_client = old
+            expect_raises(QUIC::MigrationError, "does not work") { session.migrate }
+            session.local_address.should eq old
+            stream << "y"
+            stream.read_char.should eq 'y'
           end
         end
       end
+    end
 
-      # Handshake must complete before we can open streams
-      server_handshake_complete.should be_true
-      server_session = ctx.server_session
-      server_session.should_not be_nil
-
-      if srv = server_session
-        # Server unidirectional: initiator=1, direction=1 → bit pattern 0bXXXX11
-        stream1 = srv.open_stream(:unidirectional)
-        stream2 = srv.open_stream(:unidirectional)
-        stream3 = srv.open_stream(:unidirectional)
-
-        # Verify bit 0 = 1 (server-initiated) and bit 1 = 1 (unidirectional)
-        (stream1.id & 0x1).should eq(1) # Server-initiated
-        (stream1.id & 0x2).should eq(2) # Unidirectional
-        (stream2.id & 0x1).should eq(1)
-        (stream2.id & 0x2).should eq(2)
-        (stream3.id & 0x1).should eq(1)
-        (stream3.id & 0x2).should eq(2)
-
-        # Verify IDs are increasing
-        stream2.id.should be > stream1.id
-        stream3.id.should be > stream2.id
+    it "raises on servers, and if the address cannot be used" do
+      with_sessions do |client, server|
+        expect_raises(QUIC::MigrationError, "Only clients") { server.migrate }
+        expect_raises(QUIC::MigrationError, "cannot be used") { client.migrate(Socket::IPAddress.new("192.0.2.1", 0)) }
+        expect_raises(QUIC::MigrationError, "cannot be used") { client.migrate(Socket::IPAddress.new("::1", 0)) }
       end
-
-      ctx.close
     end
   end
 
-  describe "open_stream" do
-    it "opens unidirectional stream" do
-      next unless QUICIntegrationHelpers.certificates_available?
-
-      ctx = QUICIntegrationHelpers::TestContext.new
-
-      # Wait for handshake to complete
-      ctx.run_loop(iterations: 200, timeout: 3.seconds) do |context, _|
-        if context.client_session.handshake_completed?
-          :break
+  it "survives a NAT that changes the port" do
+    with_server(ECHO) do |port, server|
+      Network.open(port) do |network|
+        Fixtures.client.connect("127.0.0.1", network.port) do |session|
+          stream = session.open_stream
+          stream << "x"
+          stream.read_char.should eq 'x'
+          before = server.sessions.first.remote_address
+          network.rebind
+          data = random_bytes(500_000)
+          spawn { stream.write(data) }
+          received = Bytes.new(data.size)
+          stream.read_fully(received)
+          received.should eq data
+          server.sessions.first.remote_address.should_not eq before
         end
-      end
-
-      # Handshake must complete before we can open streams
-      ctx.client_session.handshake_completed?.should be_true
-
-      stream = ctx.client_session.open_stream(:unidirectional)
-      stream.should_not be_nil
-      stream.kind.should eq(QUIC::Stream::Kind::Unidirectional)
-      ctx.client_session.streams[stream.id]?.should_not be_nil
-
-      ctx.close
-    end
-
-    # Note: Opening bidirectional streams requires completing the handshake first.
-    # This is tested in the integration test (spec/integration/echo_test_spec.cr)
-    # where a full client-server handshake occurs.
-  end
-
-  describe "error handling" do
-    it "handles close with error code" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Should not crash when closing with error code
-        session.close(error_code: 42_u64)
-        session.started?.should be_false
-        session.streams.size.should eq 0
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "handles multiple close calls gracefully" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        ssl_ctx = OpenSSL::SSL::Context::Client.new
-        ssl_ctx.verify_mode = OpenSSL::SSL::VerifyMode::NONE
-        ssl_ctx.alpn_protocols = ["h3"]
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote, ssl_context: ssl_ctx, auto_start_transport: false)
-
-        session.started?.should be_true
-
-        # Close multiple times should not crash
-        session.close
-        session.started?.should be_false
-        session.close # Second close
-        session.started?.should be_false
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "closes all streams when session closes" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Create streams via on_recv_stream_data (simulating received streams)
-        session.on_recv_stream_data(1_i64, "test1".to_slice, false)
-        session.on_recv_stream_data(5_i64, "test2".to_slice, false)
-
-        session.streams.size.should eq 2
-
-        # Close session
-        session.close
-
-        # All streams should be cleared
-        session.streams.size.should eq 0
-      ensure
-        endpoint.try &.close
-      end
-    end
-  end
-
-  describe "stream management" do
-    it "retrieves stream by ID" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Create a stream via on_recv_stream_data
-        session.on_recv_stream_data(4_i64, "test".to_slice, false)
-
-        # Retrieve it
-        retrieved = session.stream?(4_u64)
-        retrieved.should_not be_nil
-        retrieved.try(&.id).should eq 4_u64
-
-        # Non-existent stream
-        missing = session.stream?(999_u64)
-        missing.should be_nil
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "closes stream by ID" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Create streams via on_recv_stream_data
-        session.on_recv_stream_data(8_i64, "test1".to_slice, false)
-        session.on_recv_stream_data(12_i64, "test2".to_slice, false)
-
-        session.streams.size.should eq 2
-
-        # Close one stream
-        session.close_stream(8_u64)
-
-        session.streams.size.should eq 1
-        session.stream?(8_u64).should be_nil
-        session.stream?(12_u64).should_not be_nil
-      ensure
-        endpoint.try &.close
-      end
-    end
-  end
-
-  describe "timer management" do
-    it "schedules and retrieves timeout" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Initially no timeout
-        session.next_timeout.should be_nil
-
-        # Schedule a timeout
-        deadline = 123456789_u64
-        session.schedule_timeout(deadline)
-
-        # Should return the deadline
-        session.next_timeout.should eq deadline
-      ensure
-        endpoint.try &.close
-      end
-    end
-
-    it "clears timeout" do
-      endpoint = QUICSpec::RecordingEndpoint.new(QUICSpec::FakeUDPSocket.new)
-      begin
-        endpoint.start
-        remote = Socket::IPAddress.new("127.0.0.1", 4433)
-        session = QUIC::Session.new(endpoint: endpoint, remote_address: remote)
-
-        # Schedule a timeout
-        deadline = 123456789_u64
-        session.schedule_timeout(deadline)
-        session.next_timeout.should eq deadline
-
-        # Clear it
-        session.clear_timeout
-        session.next_timeout.should be_nil
-      ensure
-        endpoint.try &.close
       end
     end
   end
