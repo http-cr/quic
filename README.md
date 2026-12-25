@@ -99,7 +99,7 @@ end
 
 The other side gets the streams from `Session#accept_stream`, one by one.
 `#handle_streams`, as in the program above, runs a block in a fiber for each. `#each_stream`
-does not start fibers; it is for streams that have to be handled in order:
+does not start fibers; it is for streams that are handled one at a time:
 
 ```crystal
 def log(session : QUIC::Session, output : IO) : Nil
