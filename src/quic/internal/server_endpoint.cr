@@ -21,7 +21,11 @@ module QUIC
     @transport_params : Ngtcp2::TransportParams
     @mutex = Sync::Mutex.new
     @links = [] of Link
+    # Sessions that were never established, also if they failed, as long as they use
+    # memory.
     @handshaking = Set(Session).new
+    # Sessions that are over, but still answer.
+    @lingering = Set(Session).new
     # Sessions that are not over for the application.
     @open = Set(Session).new
     @accepting = true
@@ -44,7 +48,7 @@ module QUIC
       @mutex.synchronize { @open.to_a }
     end
 
-    # How many handshakes are in progress.
+    # How many handshakes are in progress, or failed a short while ago.
     def handshaking : Int32
       @mutex.synchronize { @handshaking.size }
     end
@@ -135,6 +139,7 @@ module QUIC
       if other = @router.add?(session, [header.dcid, id])
         # The same packet came to another socket at the same time.
         session_closed(session)
+        session_finished(session)
         return other.deliver(data.dup, link, remote)
       end
       session.deliver(data.dup, link, remote)
@@ -199,14 +204,28 @@ module QUIC
 
     def session_closed(session : Session) : Nil
       @mutex.synchronize do
-        @handshaking.delete(session)
         @open.delete(session)
         @changes.wake
       end
     end
 
+    # Anybody can start handshakes that fail, from any address. If they stayed
+    # without limit, they would use more memory than sessions may.
+    def linger?(session : Session) : Bool
+      @mutex.synchronize do
+        next @handshaking.size <= @config.handshake_limit if @handshaking.includes?(session)
+        next false if @lingering.size >= @config.max_connections
+        @lingering << session
+        true
+      end
+    end
+
     def session_finished(session : Session) : Nil
       @router.remove(session)
+      @mutex.synchronize do
+        @handshaking.delete(session)
+        @lingering.delete(session)
+      end
     end
 
     def remember(session : Session, ticket : SessionTicket?, token : Bytes?) : Nil

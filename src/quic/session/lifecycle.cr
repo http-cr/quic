@@ -24,7 +24,8 @@ module QUIC
     # `#drain`, before.
     #
     # The peer gets *code*, whose meaning depends on the application protocol, and
-    # *reason*, an explanation for humans. Returns when they are sent. Does
+    # *reason*, an explanation for humans. It has to fit in a packet, so only the
+    # first 1024 bytes are sent, or 256 before the handshake is confirmed. Returns when they are sent. Does
     # nothing if the connection is over; the first reason counts.
     def close(code : Int = 0, reason : String = "", *, drain : Time::Span? = nil) : Nil
       info = Ngtcp2::CloseInfo.application(Session.check_code(code), reason)
@@ -36,7 +37,7 @@ module QUIC
     # Waits until the peer has acknowledged everything that was written to the
     # streams so far, including their ends if they are closed, and until queued
     # datagrams are sent. Returns false if it has not after *timeout*, or if the
-    # connection is over.
+    # connection is over. `Stream#wait_closed` does this for a single stream.
     #
     # That the peer has the data does not mean that its application has read it.
     # If that matters, wait for an answer, or for the peer to close the connection.
@@ -46,6 +47,8 @@ module QUIC
         @draining += 1
         begin
           until delivered?
+            # The driver has to look again at a certain time.
+            wake if @unsettled
             return false if @close_reason || !wait(@changes, deadline)
           end
           @close_reason.nil?
@@ -57,11 +60,44 @@ module QUIC
 
     # How many fibers wait in `#drain`.
     @draining = 0
+    # Whether the last attempt to write a packet found nothing to send, or was not
+    # allowed to, and nothing has happened since.
+    @quiet = false
+    # When the last packet was written.
+    @sent_at = 0_u64
+    # Whether `#delivered?` was false only because it is too early to tell.
+    @unsettled = false
 
     private def delivered? : Bool
+      @unsettled = false
       return false unless @queued_datagrams.empty?
-      in_flight = connection?.try(&.stats.bytes_in_flight) != 0
-      @streams.each_value.none?(&.undelivered?(in_flight))
+      return true unless connection = connection?
+      @streams.each_value do |stream|
+        return false if stream.undelivered? { |losses| end_delivered?(connection, stream, losses) }
+      end
+      true
+    end
+
+    # Whether the peer has the end of *stream*, given that it has all data, that the
+    # end was sent after it on its own, when *losses* packets of the stream had been
+    # lost, and that it was not acknowledged on its own.
+    private def end_delivered?(connection, stream, losses) : Bool
+      # On its way.
+      return false if connection.lost_stream_packets(stream.id) <= losses
+      # It was lost. If data before it was lost as well, both were sent again in one
+      # packet, and the acknowledgement of the data was also that of the end. If not,
+      # the end is sent again on its own, as soon as pacing allows.
+      return false unless @quiet && connection.stats.bytes_in_flight == 0
+      return true if Ngtcp2.timestamp >= settled_at(connection)
+      @unsettled = true
+      false
+    end
+
+    # When nothing that was lost waits for being sent again, if nothing is sent
+    # before. Pacing spreads a full congestion window over a round trip, and does not
+    # hold back a packet for longer.
+    private def settled_at(connection) : UInt64
+      @sent_at + (connection.pto * 3).total_nanoseconds.to_u64
     end
 
     # Whether the connection is over.

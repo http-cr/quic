@@ -65,6 +65,105 @@ describe "QUIC over a bad network" do
     end
   end
 
+  it "waits a moment before it believes that nothing is left to send" do
+    config = QUIC::Config.new
+    config.idle_timeout = 1.hour
+    with_server(ECHO, config) do |port|
+      Network.open(port) do |network|
+        session = Fixtures.client(config: config).connect("127.0.0.1", network.port)
+        stream = session.open_stream
+        losses = -> { session.synchronize { session.connection?.try(&.lost_stream_packets(stream.id)) || 0_u64 } }
+        # Every other packet.
+        packets = 0
+        network.drop = ->(from_client : Bool, _data : Bytes) { from_client && (packets += 1).odd? }
+        until losses.call > 0
+          stream << "x"
+          sleep 1.millisecond
+        end
+        network.drop = ->(_from_client : Bool, _data : Bytes) { false }
+        session.drain(LIMIT).should be_true
+        # Until nothing but the idle timeout could wake the session.
+        eventually { session.synchronize { session.connection?.try(&.expiry).try(&.> Ngtcp2.timestamp + 60_000_000_000) } || false }
+
+        # The same stream, but with an end that was sent before the loss, and that
+        # nobody has told anything about.
+        ended = QUIC::Stream.new(session, stream.id)
+        ended << "x"
+        ended.close_write
+        session.open_stream << "y"
+        session.synchronize do
+          ended.sent(1, fin: false, losses: 0)
+          ended.sent(0, fin: true, losses: 0)
+          ended.acknowledge(1, 1)
+          session.unschedule(ended)
+          session.@streams[stream.id] = ended
+        end
+        session.drain(LIMIT).should be_true
+        session.synchronize do
+          session.@quiet.should be_true
+          connection = session.connection?.should_not be_nil
+          waited = (Ngtcp2.timestamp - session.@sent_at).nanoseconds
+          waited.should be >= connection.pto * 3
+        end
+        session.close
+      end
+    end
+  end
+
+  it "does not take the end of a stream for delivered that was lost" do
+    # Each connection is closed right after `#drain`, so an end that is still
+    # missing never arrives. It takes several coincidences to lose only the end
+    # and have nothing else to wait for.
+    lost = Atomic(Int32).new(0)
+    complete = Atomic(Int32).new(0)
+    handler = ->(session : QUIC::Session) do
+      while stream = session.accept_stream
+        begin
+          stream.skip_to_end
+          complete.add(1)
+        rescue IO::Error
+          lost.add(1)
+        end
+      end
+    end
+    config = QUIC::Config.new
+    config.handshake_timeout = config.idle_timeout = 1.minute
+    with_server(handler, config) do |port|
+      workers = Array.new(10) do |seed|
+        in_fiber do
+          Network.open(port, seed) do |network|
+            network.loss = 0.15
+            network.reordering = 0.1
+            random = Random.new(seed)
+            client = Fixtures.client(config: config)
+            20.times do
+              session = client.connect("127.0.0.1", network.port)
+              3.times do
+                stream = session.open_stream(:unidirectional)
+                stream.write(Bytes.new(random.rand(1..3000)))
+                Fiber.yield
+                stream.close_write
+              end
+              session.drain(1.minute).should be_true
+              session.close
+            end
+          end
+          true
+        end
+      end
+      workers.each do |worker|
+        select
+        when result = worker.receive
+          result.should eq true
+        when timeout(100.seconds)
+          fail "Too slow"
+        end
+      end
+      eventually { lost.get + complete.get == 600 }
+      lost.get.should eq 0
+    end
+  end
+
   it "ends on both sides when the end of the connection is lost" do
     config = QUIC::Config.new
     config.idle_timeout = 200.milliseconds
@@ -99,6 +198,12 @@ describe "QUIC over a bad network" do
           !from_client && asked < 3
         end
         stream << "x"
+        # The server answers for a few round trips only, and those are short here. So
+        # do not leave it to timers when the client asks.
+        until session.closed?
+          session.send_datagram?(Bytes[1]) rescue break
+          sleep 100.microseconds
+        end
         reason = session.wait_closed(LIMIT)
         reason.kind.remote?.should be_true
         reason.code.should eq 5

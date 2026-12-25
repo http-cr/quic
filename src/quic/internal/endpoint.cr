@@ -22,6 +22,10 @@ module QUIC
     # The session is over as far as the application can see.
     abstract def session_closed(session : Session) : Nil
 
+    # Whether the session may stay for a while, to answer late packets. Asked once,
+    # after `#session_closed`.
+    abstract def linger?(session : Session) : Bool
+
     # The session needs nothing any more: it neither sends nor receives.
     abstract def session_finished(session : Session) : Nil
 

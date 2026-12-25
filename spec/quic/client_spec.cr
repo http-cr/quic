@@ -171,6 +171,24 @@ describe QUIC::Client do
       end
     end
 
+    it "connects to addresses with a zone" do
+      # The first interface is the loopback interface.
+      with_server(ECHO, host: "::1") do |port|
+        Fixtures.client.connect("::1%1", port, server_name: "localhost") { |session| ask(session, "x").should eq "x" }
+        accept = ->(_certificate : QUIC::Certificate) { true }
+        QUIC::Client.new(alpn: {"spec"}, verify_certificate: accept).connect("::1%1", port) { |session| ask(session, "x").should eq "x" }
+      end
+    end
+
+    {% if flag?(:darwin) %}
+      it "connects to link-local addresses" do
+        with_server(ECHO, host: "fe80::1%lo0") do |port|
+          accept = ->(_certificate : QUIC::Certificate) { true }
+          QUIC::Client.new(alpn: {"spec"}, verify_certificate: accept).connect("fe80::1%lo0", port) { |session| ask(session, "x").should eq "x" }
+        end
+      end
+    {% end %}
+
     it "raises for names without address, and bad arguments" do
       expect_raises(Socket::Error) { Fixtures.client.connect("nobody.invalid", 1) }
       expect_raises(Socket::Error | ArgumentError) { Fixtures.client.connect("127.0.0.1", 100_000) }
@@ -245,7 +263,54 @@ describe QUIC::Client do
     end
   end
 
+  describe "resumption with other settings" do
+    it "does not accept a ticket that was obtained with less verification" do
+      with_server(WAIT) do |port|
+        tls = OpenSSL::SSL::Context::Client.new
+        tls.verify_mode = :none
+        ticket = QUIC::Client.new(alpn: {"spec"}, tls: tls).connect("127.0.0.1", port, &.wait_session_ticket(LIMIT))
+        expect_raises(ArgumentError, "not verified") { Fixtures.client.connect("127.0.0.1", port, ticket: ticket) }
+
+        tls = OpenSSL::SSL::Context::Client.new
+        ticket = Fixtures.client.connect("127.0.0.1", port, &.wait_session_ticket(LIMIT))
+        expect_raises(ArgumentError, "other authorities") do
+          QUIC::Client.new(alpn: {"spec"}, tls: tls).connect("127.0.0.1", port, ticket: ticket)
+        end
+      end
+    end
+  end
+
+  it "ignores address validation tokens that it could not use" do
+    handler = ->(session : QUIC::Session) do
+      session.synchronize { session.connection?.try(&.submit_new_token(Bytes.new(600, 1))) }
+      ECHO.call(session)
+    end
+    with_server(handler) do |port|
+      client = Fixtures.client
+      3.times do
+        client.connect("127.0.0.1", port) do |session|
+          ask(session, "x").should eq "x"
+          session.wait_session_ticket(LIMIT)
+        end
+      end
+    end
+  end
+
   describe "early data" do
+    it "is not sent to an address that the name does not have any more" do
+      with_server(EARLY, early_config) do |port|
+        client = Fixtures.client
+        client.connect("127.0.0.1", port, &.wait_session_ticket(LIMIT))
+        with_black_hole do |other_port|
+          client.cache.@servers.each_value { |server| server.address = Socket::IPAddress.new("127.0.0.1", other_port) }
+          client.connect("127.0.0.1", port, early_data: true) do |session|
+            session.remote_address.port.should eq port
+            ask(session, "x").should eq "x true"
+          end
+        end
+      end
+    end
+
     it "is sent before the handshake" do
       with_server(EARLY, early_config) do |port|
         Network.open(port) do |network|
@@ -295,8 +360,10 @@ describe QUIC::Client do
           other_stream = session.open_stream
           session.send_datagram("lost".to_slice)
           expect_raises(QUIC::EarlyDataRejected) { stream.gets_to_end }
+          expect_raises(QUIC::EarlyDataRejected) { stream.wait_closed(LIMIT) }
           expect_raises(QUIC::EarlyDataRejected) { other_stream << "y" }
           session.wait_established(LIMIT)
+          session.stream_count.should eq 0
           session.early_data_status.rejected?.should be_true
           # The new stream has the same ID.
           ask(session, "x").should eq "x false"

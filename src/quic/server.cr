@@ -28,9 +28,7 @@ module QUIC
   class Server
     getter config : Config
 
-    @contexts = {} of String => OpenSSL::SSL::Context::Server
-    # Keeps the TLS configuration of additional hosts alive.
-    @tls = [] of Ngtcp2::ServerTLS
+    @hosts = {} of String => OpenSSL::SSL::Context::Server
     @handlers = {} of String => Session ->
     @links = [] of Link
     @endpoint : ServerEndpoint?
@@ -39,8 +37,9 @@ module QUIC
     @done = Channel(Nil).new
 
     # *context* has the certificate for clients that do not ask for one of the
-    # names given to `#add_host`. It is changed for QUIC and the protocols of this
-    # server, so use it for nothing else, such as HTTPS over TCP or another server.
+    # names given to `#add_host`. If its verify mode says so, clients need a
+    # certificate, too. It can be shared with other servers, also for HTTPS over TCP,
+    # but must not be changed while the server is listening.
     def initialize(@context : OpenSSL::SSL::Context::Server, config : Config = Config.new)
       @config = config.dup
     end
@@ -58,13 +57,17 @@ module QUIC
       self
     end
 
-    # Uses the certificate of *context* for clients that ask for *name*, which can
-    # be a wildcard like `"*.example.com"`. Sessions of all hosts have the same
-    # handlers, which can look at `Session#server_name`.
+    # Uses *context* for clients that ask for *name*, which can be a wildcard like
+    # `"*.example.com"`: its certificate, and its verify mode and authorities for the
+    # certificates of clients, no matter what those of the main context are.
+    # Sessions of all hosts have the same handlers, which can look at
+    # `Session#server_name`.
     #
-    # Raises `Error` if the server is listening already.
+    # Raises `ArgumentError` if *name* is not a DNS name, and `Error` if the server is
+    # listening already.
     def add_host(name : String, context : OpenSSL::SSL::Context::Server) : self
-      configure { @contexts[name.downcase.rchop('.')] = context }
+      name = Ngtcp2::ServerTLS.normalize_host(name)
+      configure { @hosts[name] = context }
       self
     end
 
@@ -142,26 +145,9 @@ module QUIC
     end
 
     private def create_endpoint : ServerEndpoint
-      alpn = @handlers.keys
-      tls = Ngtcp2::ServerTLS.new(@context, alpn: alpn, early_data: config.early_data?)
-      unless @contexts.empty?
-        @contexts.each_value { |context| @tls << Ngtcp2::ServerTLS.new(context, alpn: alpn, early_data: config.early_data?) }
-        Server.choose_context(@context, @contexts)
-      end
+      tls = Ngtcp2::ServerTLS.new(@context, alpn: @handlers.keys, early_data: config.early_data?, hosts: @hosts)
       handlers = @handlers
       ServerEndpoint.new(config, tls) { |session| handlers[session.alpn].call(session) }
-    end
-
-    # :nodoc:
-    #
-    # Makes *context* give way to that of the requested host. In a method of its
-    # own because the block must not refer to anything that refers to *context*,
-    # like a handler, or it would never be finalized.
-    def self.choose_context(context, hosts : Hash(String, OpenSSL::SSL::Context::Server)) : Nil
-      context.on_server_name do |name|
-        name = name.downcase
-        hosts[name]? || name.index('.').try { |dot| hosts["*#{name[dot..]}"]? }
-      end
     end
 
     # The sessions that are not over.

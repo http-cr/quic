@@ -14,7 +14,7 @@ private def order(priorities : Array(QUIC::Priority), count : Int32, sizes = Arr
   Array.new(count) do
     stream = scheduler.next?(data: true)
     next -1 unless stream
-    stream.sent(1, false)
+    stream.sent(1, fin: false, losses: 0)
     scheduler.sent(stream)
     streams.index!(stream)
   end

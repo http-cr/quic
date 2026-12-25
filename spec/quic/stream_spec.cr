@@ -217,6 +217,52 @@ describe QUIC::Stream do
     end
   end
 
+  describe "#wait_closed" do
+    it "returns when both sides have received everything" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        waiters = {local, remote}.map { |stream| in_fiber { stream.wait_closed } }
+        local << "question"
+        local.close_write
+        remote.gets_to_end.should eq "question"
+        expect_raises(IO::TimeoutError) { remote.wait_closed(1.millisecond) }
+        remote << "answer"
+        remote.close
+        waiters.each { |waiter| receive(waiter).should be_nil }
+        local.gets_to_end.should eq "answer"
+        # Also later, and when the connection is over.
+        client.close
+        local.wait_closed(LIMIT)
+      end
+    end
+
+    it "tells that the peer has given up, without reading or writing" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        # Data that nobody reads does not hide it.
+        local << "x"
+        waiter = in_fiber { remote.wait_closed }
+        local.reset(5)
+        receive(waiter).should(be_a(QUIC::StreamReset)).code.should eq 5
+
+        local, remote = stream_pair(client, server)
+        waiter = in_fiber { remote.wait_closed }
+        local.stop_sending(6)
+        receive(waiter).should(be_a(QUIC::StopSending)).code.should eq 6
+        expect_raises(QUIC::StopSending) { remote.wait_closed }
+      end
+    end
+
+    it "raises when the connection ends before" do
+      with_sessions do |client, server|
+        _, remote = stream_pair(client, server)
+        waiter = in_fiber { remote.wait_closed }
+        client.close(3)
+        receive(waiter).should(be_a(QUIC::ConnectionError)).reason.code.should eq 3
+      end
+    end
+  end
+
   describe "flow control" do
     it "blocks a writer whose peer does not read, and bounds memory on both sides" do
       config = limited_config(stream_window: 100_000)

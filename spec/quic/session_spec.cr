@@ -63,6 +63,22 @@ describe QUIC::Session do
       end
     end
 
+    it "tells the peer at once that a stream was taken that is over" do
+      config = QUIC::Config.new
+      config.max_streams_uni = 2
+      config.idle_timeout = 1.hour
+      with_sessions(client_config: config, server_config: config) do |client, server|
+        2.times { client.open_stream(:unidirectional, &.close) }
+        # Nothing else is going to wake the server: neither packets nor timers.
+        {client, server}.each do |session|
+          eventually { session.synchronize { session.connection?.try(&.expiry).try(&.> Ngtcp2.timestamp + 60_000_000_000) } || false }
+        end
+        client.open_stream?(:unidirectional).should be_nil
+        server.accept_stream(LIMIT).should_not be_nil
+        client.open_stream(:unidirectional, timeout: LIMIT).close
+      end
+    end
+
     it "does not count streams as closed whose data was not read" do
       config = QUIC::Config.new
       config.max_streams_uni = 3
@@ -154,6 +170,40 @@ describe QUIC::Session do
       end
     end
 
+    it "drops datagrams that became too large, instead of getting stuck" do
+      with_sessions do |client, server|
+        # As if the path had changed since it was accepted.
+        client.synchronize { client.@queued_datagrams.push(Bytes.new(60_000)) }
+        client.send_datagram("small".to_slice)
+        server.receive_datagram(LIMIT).should eq "small".to_slice
+      end
+    end
+
+    it "sends empty datagrams" do
+      with_sessions do |client, server|
+        client.send_datagram(Bytes.empty)
+        server.receive_datagram(LIMIT).should eq Bytes.empty
+      end
+    end
+
+    it "gives up after the timeout" do
+      config = QUIC::Config.new
+      config.datagram_send_queue = 1
+      with_server(ECHO) do |port|
+        Network.open(port) do |network|
+          client = Fixtures.client(config: config).connect("127.0.0.1", network.port)
+          # The congestion window is full when nothing is acknowledged.
+          network.drop = ->(_from_client : Bool, _data : Bytes) { true }
+          error = expect_raises(IO::TimeoutError, "Too many datagrams") do
+            loop { client.send_datagram(Bytes.new(1000), timeout: 100.milliseconds) }
+          end
+          error.should_not be_nil
+          client.closed?.should be_false
+          client.close
+        end
+      end
+    end
+
     it "raises if the datagram is too large" do
       with_sessions do |client, _|
         expect_raises(QUIC::DatagramError, "too large") { client.send_datagram(Bytes.new(65_000)) }
@@ -226,6 +276,30 @@ describe QUIC::Session do
         reason = client.close_reason.should_not be_nil
         reason.kind.local?.should be_true
         reason.code.should eq 99
+      end
+    end
+
+    it "tells the peer at any time, no matter how long the reason is" do
+      reason = "ü" * 50_000
+      sessions = Channel(QUIC::Session).new(2)
+      closing = false
+      handler = ->(session : QUIC::Session) do
+        closing ? session.close(7, reason) : session.wait_closed
+        sessions.send(session)
+      end
+      with_server(handler) do |port|
+        # Right after the handshake, when there is less room in a packet.
+        Fixtures.client.connect("127.0.0.1", port).close(7, reason)
+        closing = true
+        client = Fixtures.client.connect("127.0.0.1", port)
+        client.wait_closed(LIMIT)
+        {receive(sessions), client}.each do |session|
+          remote = session.close_reason.should_not be_nil
+          remote.kind.remote?.should be_true
+          remote.code.should eq 7
+          remote.message.size.should be >= 100
+          reason.starts_with?(remote.message).should be_true
+        end
       end
     end
 
@@ -350,6 +424,32 @@ describe QUIC::Session do
         error.reason.kind.idle_timeout?.should be_true
         error.reason.code.should be_nil
         eventually { server.sessions.empty? }
+      end
+    end
+  end
+
+  it "works with a peer that announces an idle timeout of centuries" do
+    config = QUIC::Config.new
+    config.idle_timeout = nil
+    with_server(ECHO, config) do |port, server|
+      client = Fixtures.client(config: config)
+      # More than a Time::Span of nanoseconds could hold, but not more than ngtcp2.
+      native = pointerof(client.@transport_params.@native)
+      native.value.max_idle_timeout = 12_000_000_000_000_000_000_u64
+      client.connect("127.0.0.1", port) do |session|
+        session.open_stream do |stream|
+          stream.read_timeout = LIMIT
+          stream << "x"
+          stream.read_char.should eq 'x'
+          remote = server.sessions.first
+          remote.peer_transport_params.try(&.max_idle_timeout).should eq 12_000_000_000.seconds
+          # No other timer is left.
+          eventually do
+            remote.synchronize { remote.connection?.try(&.expiry).try(&.> Int64::MAX) } || remote.closed?
+          end
+          stream << "y"
+          stream.read_char.should eq 'y'
+        end
       end
     end
   end

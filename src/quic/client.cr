@@ -49,8 +49,8 @@ module QUIC
     @verifier : (Certificate -> Bool)?
 
     # *alpn* are the application protocols to offer, best first. The *tls* context
-    # is changed for QUIC and these protocols, so use it for nothing else, not even
-    # for another client.
+    # can be shared with other clients, also for HTTPS over TCP, but must not be
+    # changed while it is in use.
     def initialize(*, alpn : Enumerable(String), tls : OpenSSL::SSL::Context::Client = OpenSSL::SSL::Context::Client.new,
                    config : Config = Config.new, verify_certificate : (Certificate -> Bool)? = nil)
       @config = config.dup
@@ -71,7 +71,9 @@ module QUIC
     # if that is not *host*. *local_address* is where to connect from.
     #
     # The session is resumed, which saves some work, with *ticket* or, if *resume*,
-    # with one from an earlier connection to the same server.
+    # with one from an earlier connection to the same server. The certificate is not
+    # verified again then, so a *ticket* has to be from a client that verified it with
+    # the same authorities and settings.
     #
     # With *early_data*, and if the ticket allows it, returns before the handshake
     # begins, so that data can be sent at once (0-RTT). **An attacker can make the
@@ -79,7 +81,8 @@ module QUIC
     # harm when it is done twice, until `Session#wait_established` returns. The
     # server can also reject it: then streams opened before raise
     # `EarlyDataRejected`, and have to be done again. If the ticket does not allow
-    # early data, this is the same as without.
+    # early data, this is the same as without. Early data goes to one address only: the
+    # one of the last connection, if the name still has it.
     #
     # Raises `CertificateError` if the server is not trusted, another
     # `ConnectionError` if there is no connection, `Socket::Error` if the name has
@@ -93,8 +96,9 @@ module QUIC
 
       if early_data && ticket && ticket.early_data?
         # Data can be sent to one address only.
-        address = known.try(&.address) || addresses(host, port, local_address).first
-        return attempt(address, options).establish
+        candidates = addresses(host, port, local_address)
+        address = known.try(&.address).try { |last| last if last.in?(candidates) }
+        return attempt(address || candidates.first, options).establish
       end
       connect(addresses(host, port, local_address), options)
     end

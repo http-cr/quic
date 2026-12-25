@@ -2,6 +2,8 @@ module QUIC
   class Session
     # How long to stay around after the end at most, to answer late packets.
     private MAX_LINGER = 5.seconds
+    # How long to sleep at most. Peers can announce timeouts of centuries.
+    private MAX_SLEEP = 1.hour
 
     # Received packets that are being processed. Exchanged with those of the
     # inbox.
@@ -33,7 +35,7 @@ module QUIC
         step
       end
       synchronize { part }
-      linger
+      linger if @endpoint.linger?(self)
     rescue ex
       Log.error(exception: ex) { "Session failed" }
       synchronize { fail(ex) }
@@ -62,7 +64,7 @@ module QUIC
           if @close_reason
             attempt_close(batch)
           else
-            timeout = time_left(@connection)
+            timeout = @connection.try { |connection| time_left(connection) }
           end
         end
         # Before the packets, because they may contain new connection IDs.
@@ -103,6 +105,7 @@ module QUIC
 
     private def receive(connection) : Nil
       @packets = @inbox.swap(@packets)
+      @quiet = false unless @packets.empty?
       @packets.each do |packet|
         path = @path
         unless path.remote == packet.remote && path.local == packet.link.local_address
@@ -113,6 +116,7 @@ module QUIC
         @heard_of_peer = true
       end
       if (expiry = connection.expiry) && expiry <= (now = Ngtcp2.timestamp)
+        @quiet = false
         connection.handle_expiry(now)
       end
       if @path_changed
@@ -164,6 +168,8 @@ module QUIC
       end
       # For pacing: this was one burst.
       connection.update_packet_tx_time(now)
+      @sent_at = now if size > 0
+      @quiet = !more
       more
     ensure
       @changes.wake if @draining > 0 && delivered?
@@ -186,7 +192,7 @@ module QUIC
 
     # Returns nil if there is no datagram.
     private def write_datagram(connection, buffer, now) : Ngtcp2::WriteResult?
-      limit = connection.max_datagram_size || 0
+      limit = connection.max_datagram_size || -1
       while (datagram = @queued_datagrams.first?) && datagram.size > limit
         remove_datagram
       end
@@ -214,7 +220,7 @@ module QUIC
         unschedule(stream)
       else
         if size = result.stream_bytes
-          stream.sent(size, result.fin?)
+          stream.sent(size, result.fin?, connection.lost_stream_packets(stream.id))
           @scheduler.sent(stream)
         end
       end
@@ -222,9 +228,12 @@ module QUIC
     end
 
     private def time_left(connection) : Time::Span?
-      return unless expiry = connection.try(&.expiry)
+      expiry = connection.expiry
+      expiry = Math.min(expiry || UInt64::MAX, settled_at(connection)) if @unsettled && @draining > 0
+      return unless expiry
       now = Ngtcp2.timestamp
-      expiry > now ? (expiry - now).nanoseconds : Time::Span.zero
+      return Time::Span.zero unless expiry > now
+      Math.min(expiry - now, MAX_SLEEP.total_nanoseconds.to_u64).nanoseconds
     end
 
     # Writes the packet that ends the connection.

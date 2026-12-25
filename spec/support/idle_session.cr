@@ -21,6 +21,10 @@ module Fixtures
     def session_closed(session) : Nil
     end
 
+    def linger?(session) : Bool
+      true
+    end
+
     def session_finished(session) : Nil
     end
 

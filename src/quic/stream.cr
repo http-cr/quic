@@ -77,12 +77,18 @@ module QUIC
     @end_sent = false
     # Whether the end was in a frame of its own.
     @end_sent_alone = false
+    # How many packets of the stream had been lost before it.
+    @losses_before_end = 0_u64
     # Whether such a frame was acknowledged.
     @end_alone_acknowledged = false
     @end_acknowledged = false
     @blocked = false
 
     @closed = false
+    # Whether the stream ended in both directions, while the connection lasted.
+    @over = false
+    # Fibers in `#wait_closed`. Few streams have any.
+    @watchers : Waiters?
     # Whether ngtcp2 knows the stream. If not, there may be another one by now
     # that has the same ID, after early data was rejected.
     @attached = true
@@ -281,6 +287,32 @@ module QUIC
       @session.wake
     end
 
+    # Waits until the stream is over in both directions: until the peer has received
+    # everything that was written, including the end, and this side everything of the
+    # peer. This tells a handler that does nothing with a stream for a while when
+    # there is no point in going on:
+    #
+    # * Raises `StreamReset` if the peer gives up sending, and `StopSending` if it
+    #   does not want to receive any more. Data that was received before is not
+    #   needed to notice this, and does not have to be read.
+    # * Raises `ConnectionError` if the connection ends before.
+    # * Raises `IO::TimeoutError` if nothing of this happens within *timeout*.
+    #
+    # After `#close`, it returns when the peer has what was written.
+    def wait_closed(timeout : Time::Span? = nil) : Nil
+      deadline = timeout.try { |span| Time.instant + span }
+      @session.synchronize do
+        loop do
+          @reset_code.try { |code| raise StreamReset.new(code) }
+          @stop_code.try { |code| raise StopSending.new(code) }
+          return if @over
+          check_connection
+          watchers = @watchers ||= Waiters.new
+          @session.wait(watchers, deadline) || raise IO::TimeoutError.new("The stream is not over")
+        end
+      end
+    end
+
     # Gives up sending (RESET_STREAM), and forgets data that was not sent yet. The
     # peer gets *code*, whose meaning depends on the application protocol. Does
     # not affect the other direction, and nothing at all if the peer has received
@@ -386,7 +418,13 @@ module QUIC
       @session.credit(@incoming.bytesize)
       @incoming.clear
       finish_reading
+      wake_all
+    end
+
+    private def wake_all : Nil
       @readers.wake
+      @writers.wake
+      @watchers.try(&.wake)
     end
 
     # :nodoc:
@@ -394,6 +432,7 @@ module QUIC
       return if @write_state.reset? || @end_acknowledged
       @stop_code = code
       discard_outgoing
+      wake_all
     end
 
     # :nodoc:
@@ -419,12 +458,14 @@ module QUIC
 
     # :nodoc:
     #
-    # *size* bytes were given to ngtcp2, and the end of the stream if *fin*.
-    def sent(size : Int32, fin : Bool) : Nil
+    # *size* bytes were given to ngtcp2, and the end of the stream if *fin*. So far,
+    # *losses* packets of the stream were lost.
+    def sent(size : Int32, fin : Bool, losses : UInt64) : Nil
       @outgoing.skip(size)
       return unless fin
       @end_sent = true
       @end_sent_alone = size == 0
+      @losses_before_end = losses
     end
 
     # :nodoc:
@@ -449,15 +490,17 @@ module QUIC
 
     # :nodoc:
     #
-    # Whether the peer has not acknowledged everything that was written, given
-    # whether *any* packets were not.
-    def undelivered?(any : Bool) : Bool
+    # Whether the peer has not acknowledged everything that was written.
+    #
+    # If the end was lost together with the data before it, both are sent again in
+    # one frame, and ngtcp2 does not tell that the acknowledgement was for both. When
+    # only this is in doubt, the block decides whether the end was delivered. It gets
+    # the number of packets of the stream that were lost before the end was sent.
+    def undelivered?(& : UInt64 -> Bool) : Bool
       return false if @write_state.reset? || !@attached
       return true if @unacknowledged > 0
       return false if !@write_state.ending? || @end_acknowledged
-      # If the end was lost together with the data before it, both are sent again
-      # in one frame, and nobody tells that the acknowledgement was for both.
-      any || !@end_sent
+      !@end_sent || !yield(@losses_before_end)
     end
 
     # :nodoc:
@@ -468,12 +511,12 @@ module QUIC
       @session.unschedule(self)
       @attached = false
       @rejected = rejected
+      @over = !rejected
       @end_acknowledged = !rejected && !@write_state.reset?
       @outgoing.clear
       @unacknowledged = 0
       release
-      @readers.wake
-      @writers.wake
+      wake_all
     end
 
     # :nodoc:
@@ -483,8 +526,7 @@ module QUIC
       @attached = false
       @outgoing.clear
       @unacknowledged = 0
-      @readers.wake
-      @writers.wake
+      wake_all
     end
   end
 end

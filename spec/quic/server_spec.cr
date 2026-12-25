@@ -1,8 +1,6 @@
 require "../spec_helper"
 
-# Closes every session as soon as it is there.
-private HANG_UP = ->(session : QUIC::Session) { session.close(1) }
-private WAIT    = ->(session : QUIC::Session) { session.wait_closed; nil }
+private WAIT = ->(session : QUIC::Session) { session.wait_closed; nil }
 
 describe QUIC::Server do
   it "serves several protocols, preferring those added first" do
@@ -55,6 +53,76 @@ describe QUIC::Server do
     ensure
       server.close
     end
+  end
+
+  it "demands certificates of clients for exactly those hosts that want them" do
+    strict = ->(name : String) do
+      context = Fixtures.server_context(name)
+      context.ca_certificates = "#{Fixtures::DIRECTORY}/ca.crt"
+      context.verify_mode = OpenSSL::SSL::VerifyMode::PEER | OpenSSL::SSL::VerifyMode::FAIL_IF_NO_PEER_CERT
+      context
+    end
+    lax = ->(name : String) { Fixtures.server_context(name) }
+    identified = Fixtures.client_context
+    identified.certificate_chain = "#{Fixtures::DIRECTORY}/client.crt"
+    identified.private_key = "#{Fixtures::DIRECTORY}/client.key"
+
+    { {lax, strict, "other.example"}, {strict, lax, "server.example"} }.each do |main, additional, guarded|
+      server = QUIC::Server.new(main.call("server"))
+      server.add_host("other.example", additional.call("other"))
+      server.handle("spec") do |session|
+        session.open_stream(:unidirectional, &.<<(session.peer_certificate ? "known" : "anonymous"))
+        session.wait_closed
+      end
+      port = server.bind("127.0.0.1", 0).port
+      spawn { server.listen }
+      begin
+        {"server.example", "other.example"}.each do |name|
+          session = Fixtures.client.connect("127.0.0.1", port, server_name: name)
+          if name == guarded
+            session.wait_closed(LIMIT).code.should eq 0x174 # certificate_required
+            QUIC::Client.new(alpn: {"spec"}, tls: identified).connect("127.0.0.1", port, server_name: name) do |other|
+              other.accept_stream(LIMIT).try(&.gets_to_end).should eq "known"
+            end
+          else
+            session.accept_stream(LIMIT).try(&.gets_to_end).should eq "anonymous"
+            session.close
+          end
+        end
+      ensure
+        server.close
+      end
+    end
+  end
+
+  it "rejects names of hosts that no client can ask for" do
+    server = QUIC::Server.new(Fixtures.server_context)
+    {"", "a b.example", "*.*.example"}.each do |name|
+      expect_raises(ArgumentError, "Invalid host name") { server.add_host(name, Fixtures.server_context) }
+    end
+    server.close
+  end
+
+  it "shares its TLS context with other servers and protocols" do
+    context = Fixtures.server_context
+    servers = {"one", "two"}.map do |name|
+      server = QUIC::Server.new(context)
+      server.handle(name, &.open_stream(:unidirectional, &.<<(name)))
+      server.bind("127.0.0.1", 0)
+      spawn { server.listen }
+      server
+    end
+    tls = Fixtures.client_context
+    clients = {"one", "two"}.map { |name| QUIC::Client.new(alpn: {name}, tls: tls) }
+    2.times do
+      servers.zip(clients, {"one", "two"}) do |server, client, name|
+        client.connect("127.0.0.1", server.addresses[0].port) do |session|
+          session.alpn.should eq name
+          session.accept_stream(LIMIT).try(&.gets_to_end).should eq name
+        end
+      end
+    end
+    servers.each(&.close)
   end
 
   it "asks for certificates of clients" do
@@ -313,6 +381,103 @@ describe QUIC::Server do
       end
     end
 
+    it "limits what failed handshakes leave behind" do
+      config = QUIC::Config.new
+      config.handshake_limit = 3
+      with_server(ECHO, config) do |port, server|
+        eventually { server.listening? }
+        endpoint = server.@endpoint.should_not be_nil
+        # Nobody has to be at the address that these are from.
+        kinds = Array.new(20) do
+          kind = Packets.exchange(port, Packets.hello({"other"}))[0] & 0xf0
+          eventually { server.sessions.empty? }
+          endpoint.handshaking.should be <= 3
+          kind
+        end
+        # First Initial packets that end the connection, then Retry.
+        kinds.first.should eq 0xc0
+        kinds.should contain(0xf0)
+        endpoint.router.sessions.size.should be <= 3
+
+        # When they are gone, nothing is left of them.
+        endpoint.router.sessions.each(&.abandon)
+        eventually { endpoint.handshaking == 0 && endpoint.router.size == 0 }
+        endpoint.@lingering.should be_empty
+        (Packets.exchange(port, Packets.hello)[0] & 0xf0).should eq 0xc0
+      end
+    end
+
+    it "does not let failed handshakes stay without limit even if it is off" do
+      config = QUIC::Config.new
+      config.handshake_limit = 3
+      config.address_validation = :never
+      with_server(ECHO, config) do |port, server|
+        20.times do
+          (Packets.exchange(port, Packets.hello({"other"}))[0] & 0xf0).should eq 0xc0
+        end
+        endpoint = server.@endpoint.should_not be_nil
+        eventually { server.sessions.empty? && endpoint.router.sessions.size <= 3 && endpoint.handshaking <= 3 }
+      end
+    end
+
+    it "limits sessions that are over, but still answer" do
+      config = QUIC::Config.new
+      config.max_connections = 2
+      config.handshake_limit = 1
+      endpoint = QUIC::ServerEndpoint.new(config, Ngtcp2::ServerTLS.new(Fixtures.server_context, alpn: {"spec"})) { }
+      sessions = Array.new(3) { Fixtures.idle_session }
+      sessions.map { |session| endpoint.linger?(session) }.should eq [true, true, false]
+      endpoint.session_finished(sessions[0])
+      endpoint.linger?(sessions[2]).should be_true
+
+      failed = Array.new(2) { Fixtures.idle_session }
+      endpoint.@handshaking.concat(failed)
+      endpoint.linger?(failed[0]).should be_false
+      endpoint.session_finished(failed[0])
+      endpoint.linger?(failed[1]).should be_true
+    end
+
+    it "sends more than it got only to clients that have a token" do
+      # More than fits in three times what a client sends at first.
+      chain = File.tempfile("chain", ".crt") do |file|
+        file << File.read("#{Fixtures::DIRECTORY}/server.crt")
+        20.times { file << File.read("#{Fixtures::DIRECTORY}/ca.crt") }
+      end
+      context = OpenSSL::SSL::Context::Server.new
+      context.certificate_chain = chain.path
+      context.private_key = "#{Fixtures::DIRECTORY}/server.key"
+      config = QUIC::Config.new
+      server = QUIC::Server.new(context, config)
+      server.handle("spec", &WAIT)
+      port = server.bind("127.0.0.1", 0).port
+      spawn { server.listen }
+
+      address = Socket::IPAddress.new("127.0.0.1", 0)
+      {config.secret.address_token(address), Bytes.empty}.each do |token|
+        socket = UDPSocket.new
+        socket.recv_buffer_size = 1_000_000
+        socket.connect("127.0.0.1", port)
+        hello = Packets.hello(token: token)
+        hello.each { |data| socket.send(data) }
+        limit = 3 * hello.sum(&.size)
+        received = 0
+        buffer = Bytes.new(2000)
+        socket.read_timeout = token.empty? ? 300.milliseconds : LIMIT
+        begin
+          until received > limit
+            received += socket.receive(buffer)[0]
+          end
+        rescue IO::TimeoutError
+        end
+        received.should be > 1200
+        (received > limit).should eq !token.empty?
+        socket.close
+      end
+    ensure
+      server.try(&.close)
+      chain.try(&.delete)
+    end
+
     it "rejects tokens that somebody else got" do
       config = QUIC::Config.new
       config.address_validation = :always
@@ -358,6 +523,44 @@ describe QUIC::Server do
   end
 
   describe "with hostile packets" do
+    it "answers them less and less often when the connection is over" do
+      with_server(ECHO) do |port, server|
+        eventually { server.listening? }
+        socket = UDPSocket.new
+        socket.connect("127.0.0.1", port)
+        buffer = Bytes.new(2000)
+        # How many packets come before nothing does for a while.
+        answers = -> do
+          count = 0
+          socket.read_timeout = 50.milliseconds
+          begin
+            loop do
+              socket.receive(buffer)
+              count += 1
+            end
+          rescue IO::TimeoutError
+          end
+          count
+        end
+        hello = Packets.hello({"other"})
+        hello.each { |data| socket.send(data) }
+        endpoint = server.@endpoint.should_not be_nil
+        eventually { server.sessions.empty? && endpoint.router.sessions.size == 1 }
+        answers.call.should be > 0
+        100.times do
+          socket.send(hello.last)
+          # Lets the server receive every packet on its own.
+          3.times { Fiber.yield }
+        end
+        # After 1, 2, 4, 8, 16, 32 and 64 packets, if none was lost.
+        count = answers.call
+        count.should be > 0
+        count.should be <= 7
+        endpoint.router.sessions.size.should eq 1
+        socket.close
+      end
+    end
+
     it "ignores garbage, and does not keep anything of it" do
       with_server(ECHO) do |port, server|
         socket = UDPSocket.new

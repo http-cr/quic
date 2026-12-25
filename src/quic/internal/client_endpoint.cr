@@ -89,6 +89,10 @@ module QUIC
     def session_closed(session : Session) : Nil
     end
 
+    def linger?(session : Session) : Bool
+      true
+    end
+
     def session_finished(session : Session) : Nil
       links = @mutex.synchronize do
         @finished = true

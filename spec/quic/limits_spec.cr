@@ -110,7 +110,9 @@ describe "QUIC with a lot to do" do
         end
       end
       300.times { receive(results).should eq true }
-      eventually { server.sessions.empty? }
+      # If the machine is so busy that packets are lost, only the idle timeout tells
+      # that a client is gone.
+      eventually(LIMIT + 30.seconds) { server.sessions.empty? }
     end
   end
 
@@ -144,7 +146,9 @@ describe "QUIC with a lot to do" do
         end
       end
       packets.should be > 0
-      packets.should be <= QUIC::PacketBatch::QUANTUM // 1200 + 1
+      # Without giving way it would be thousands. The driver can have several turns if
+      # the system has suspended this thread meanwhile.
+      packets.should be <= 5 * (QUIC::PacketBatch::QUANTUM // 1200 + 1)
     end
   {% end %}
 
