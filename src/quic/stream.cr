@@ -443,7 +443,8 @@ module QUIC
       if @end_sent && offset == @written
         @end_acknowledged = true if @end_alone_acknowledged || !@end_sent_alone
       end
-      @writers.wake if @unacknowledged <= @session.config.send_buffer_size // 2
+      # Not for every packet, but early enough for the buffer to stay full.
+      @writers.wake if @unacknowledged <= @session.config.send_buffer_size // 8 * 7
     end
 
     # :nodoc:

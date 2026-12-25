@@ -153,18 +153,18 @@ module QUIC
       now = Ngtcp2.timestamp
       quantum = Math.min(connection.send_quantum, PacketBatch::QUANTUM)
       size = 0
-      while size < quantum && !batch.full?
+      more = true
+      while more && size < quantum && !batch.full?
         @prefer_datagrams = !@prefer_datagrams
         result = write_packet(connection, batch.buffer, now)
-        unless result.packet?
-          connection.update_packet_tx_time(now)
-          return false
+        if more = result.packet?
+          batch.add(result.size, connection.send_path)
+          size += result.size
         end
-        batch.add(result.size, connection.send_path)
-        size += result.size
       end
+      # For pacing: this was one burst.
       connection.update_packet_tx_time(now)
-      true
+      more
     ensure
       @changes.wake if @draining > 0 && delivered?
     end

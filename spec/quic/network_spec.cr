@@ -45,6 +45,26 @@ describe "QUIC over a bad network" do
     end
   end
 
+  it "notices the delivery of data that was lost together with the end of the stream" do
+    with_server(ECHO) do |port|
+      Network.open(port) do |network|
+        session = Fixtures.client.connect("127.0.0.1", network.port)
+        stream = session.open_stream
+        stream << "x"
+        session.drain(LIMIT).should be_true
+        sent = -> { stream.@session.synchronize { stream.@outgoing.empty? && (!stream.@write_state.ending? || stream.@end_sent) } }
+        network.drop = ->(from_client : Bool, _data : Bytes) { from_client }
+        stream << "y"
+        eventually { sent.call }
+        stream.close_write
+        eventually { sent.call && network.dropped >= 2 }
+        network.drop = ->(_from_client : Bool, _data : Bytes) { false }
+        session.drain(LIMIT).should be_true
+        session.close
+      end
+    end
+  end
+
   it "ends on both sides when the end of the connection is lost" do
     config = QUIC::Config.new
     config.idle_timeout = 200.milliseconds

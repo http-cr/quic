@@ -274,6 +274,7 @@ describe QUIC::Stream do
           when 1 then remote.stop_sending(1)
           else
             local.reset(1)
+            eventually { !remote.reset_code.nil? }
             expect_raises(QUIC::StreamReset) { remote.gets_to_end }
           end
           {local, remote}.each(&.close)

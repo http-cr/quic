@@ -22,9 +22,9 @@ class Network
   # Where packets of clients go that were not heard of before, or after `#rebind`.
   property server_port : Int32
 
-  def initialize(@server_port, seed = 1)
+  def initialize(@server_port, seed = 1, address = Socket::IPAddress.new("127.0.0.1", 0))
     @random = Random.new(seed)
-    @front = bind
+    @front = bind(address)
     @port = @front.local_address.port
     spawn(name: "Network") do
       forward(@front) do |data, address|
@@ -56,10 +56,15 @@ class Network
     @clients.each_value(&.close)
   end
 
-  private def bind : UDPSocket
+  # Where clients connect to.
+  def address : Socket::IPAddress
+    @front.local_address
+  end
+
+  private def bind(address = Socket::IPAddress.new("127.0.0.1", 0)) : UDPSocket
     socket = UDPSocket.new
     socket.recv_buffer_size = 4_194_304
-    socket.bind("127.0.0.1", 0)
+    socket.bind(address)
     socket
   end
 

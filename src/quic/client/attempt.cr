@@ -12,8 +12,9 @@ module QUIC
         early_data : Bool,
         key : String
 
+      @mutex = Sync::Mutex.new
       @session : Session?
-      @cancelled = Atomic(Bool).new(false)
+      @cancelled = false
 
       def initialize(@client : Client, @address : Socket::IPAddress, @options : Options, @config : Config, @tls : Ngtcp2::ClientTLS,
                      @settings : Ngtcp2::Settings, @transport_params : Ngtcp2::TransportParams, @batches : BatchPool,
@@ -37,8 +38,11 @@ module QUIC
 
       # Ends the attempt, unless its session is *except*.
       def cancel(except : Session | Exception | Nil) : Nil
-        @cancelled.set(true)
-        @session.try { |session| close(session) unless session.same?(except) }
+        session = @mutex.synchronize do
+          @cancelled = true
+          @session
+        end
+        close(session) if session && !session.same?(except)
       end
 
       private def close(session) : Nil
@@ -78,8 +82,11 @@ module QUIC
           return open(version, nil, settings)
         end
         endpoint.start(session)
-        @session = session
-        close(session) if @cancelled.get
+        cancelled = @mutex.synchronize do
+          @session = session
+          @cancelled
+        end
+        close(session) if cancelled
         session
       end
 

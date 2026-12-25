@@ -133,12 +133,16 @@ describe QUIC::Client do
     end
 
     it "does not wait for an address that never answers" do
-      # IPv6 or IPv4, whichever is tried first, is a black hole.
+      # IPv6 or IPv4, whichever is tried first, is a black hole. Attempts that are
+      # not needed any more end long before this:
+      config = QUIC::Config.new
+      config.handshake_timeout = 1.hour
+      config.idle_timeout = nil
       {"127.0.0.1", "::1"}.each do |host|
         with_server(ECHO, host: host) do |port|
           other = UDPSocket.new(host == "::1" ? Socket::Family::INET : Socket::Family::INET6)
           other.bind(host == "::1" ? "127.0.0.1" : "::1", port)
-          Fixtures.client.connect("localhost", port, &.remote_address).address.should eq host
+          Fixtures.client(config: config).connect("localhost", port, &.remote_address).address.should eq host
           other.close
         end
       end

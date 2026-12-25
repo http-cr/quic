@@ -63,6 +63,21 @@ describe QUIC::Session do
       end
     end
 
+    it "does not count streams as closed whose data was not read" do
+      config = QUIC::Config.new
+      config.max_streams_uni = 3
+      with_sessions(server_config: config) do |client, server|
+        3.times { client.open_stream(:unidirectional, &.<<("x")) }
+        remotes = Array.new(3) { server.accept_stream(LIMIT).should_not be_nil }
+        client.drain(LIMIT).should be_true
+        # A few round trips later, the server could have said so.
+        3.times { stream_pair(client, server).each(&.close) }
+        client.open_stream?(:unidirectional).should be_nil
+        remotes[0].gets_to_end.should eq "x"
+        client.open_stream(:unidirectional, timeout: LIMIT).close
+      end
+    end
+
     it "closes the stream after the block, or resets it" do
       with_sessions do |client, server|
         client.open_stream(&.<<("x")).should be_a(QUIC::Stream)
@@ -121,6 +136,19 @@ describe QUIC::Session do
         largest.should be > 1100
         client.send_datagram(Bytes.new(largest, 1))
         server.receive_datagram(LIMIT).should eq Bytes.new(largest, 1)
+      end
+    end
+
+    it "works while flow control stops all streams" do
+      config = QUIC::Config.new
+      config.connection_window = config.max_connection_window = 10_000
+      with_sessions(server_config: config) do |client, server|
+        local, _ = stream_pair(client, server)
+        local.write(Bytes.new(20_000))
+        10_u8.times do |index|
+          client.send_datagram(Bytes[index])
+          server.receive_datagram(LIMIT).should eq Bytes[index]
+        end
       end
     end
 
@@ -231,6 +259,18 @@ describe QUIC::Session do
       end
     end
 
+    it "frees the memory of ngtcp2 and OpenSSL at once" do
+      with_sessions do |client, server|
+        connections = {client, server}.map { |session| session.synchronize { session.@connection }.should_not be_nil }
+        client.close
+        connections[0].destroyed?.should be_true
+        server.wait_closed(LIMIT)
+        eventually { connections[1].destroyed? }
+        # What is left are the numbers.
+        client.stats.try(&.packets_sent).should_not eq 0
+      end
+    end
+
     it "can be called by many fibers at once, and later" do
       with_sessions do |client, server|
         closers = Array.new(10) { |index| in_fiber { (index.even? ? client : server).close(index) } }
@@ -307,6 +347,26 @@ describe QUIC::Session do
         error.reason.code.should be_nil
         eventually { server.sessions.empty? }
       end
+    end
+  end
+
+  it "does not believe reports that nobody is there any more" do
+    # Anybody can send these ICMP messages.
+    with_server(ECHO) do |port|
+      network = Network.new(port)
+      session = Fixtures.client.connect("127.0.0.1", network.port)
+      stream = session.open_stream
+      stream << "x"
+      stream.read_char.should eq 'x'
+      address = network.address
+      network.close
+      stream << "y"
+      expect_raises(IO::TimeoutError) { session.wait_closed(100.milliseconds) }
+      # It works again.
+      network = Network.new(port, address: address)
+      stream.read_char.should eq 'y'
+      session.close
+      network.close
     end
   end
 
