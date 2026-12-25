@@ -221,6 +221,18 @@ describe QUIC::Session do
       end
     end
 
+    it "does not get stuck if one is queued for a peer without support" do
+      config = QUIC::Config.new
+      config.datagrams = false
+      with_sessions(client_config: config) do |client, server|
+        server.synchronize { server.@queued_datagrams.push(Bytes.empty) }
+        server.wake
+        stream_pair(server, client)
+        server.closed?.should be_false
+        server.synchronize { server.@queued_datagrams.empty? }.should be_true
+      end
+    end
+
     it "waits when too many are queued" do
       config = QUIC::Config.new
       config.datagram_send_queue = 2

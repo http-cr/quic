@@ -10,6 +10,40 @@ describe QUIC::Inbox do
     inbox.empty?.should be_true
     link.close
   end
+
+  {% if Fiber.has_constant?(:ExecutionContext) && Fiber::ExecutionContext.has_constant?(:Parallel) %}
+    it "loses nothing when several threads use it" do
+      link = QUIC::Link.bind(Socket::IPAddress.new("127.0.0.1", 0), 65_536)
+      packet = QUIC::Inbox::Packet.new(Bytes[1], link, link.local_address)
+      inbox = QUIC::Inbox.new(Int32::MAX)
+      threads = Fiber::ExecutionContext::Parallel.new("inbox", 4)
+      done = WaitGroup.new(4)
+      4.times do
+        threads.spawn do
+          50_000.times { inbox.push(packet) }
+        ensure
+          done.done
+        end
+      end
+      finished = in_fiber { done.wait }
+      received = 0
+      packets = [] of QUIC::Inbox::Packet
+      over = false
+      until over
+        select
+        when finished.receive
+          over = true
+        else
+          Fiber.yield
+        end
+        packets = inbox.swap(packets)
+        received += packets.size
+        packets.clear
+      end
+      received.should eq 200_000
+      link.close
+    end
+  {% end %}
 end
 
 describe QUIC::TokenBucket do
