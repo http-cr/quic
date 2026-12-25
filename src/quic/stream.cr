@@ -75,7 +75,10 @@ module QUIC
     @unacknowledged = 0_i64
     @written = 0_i64
     @end_sent = false
+    # Whether the end was in a frame of its own.
     @end_sent_alone = false
+    # Whether such a frame was acknowledged.
+    @end_alone_acknowledged = false
     @end_acknowledged = false
     @blocked = false
 
@@ -431,23 +434,29 @@ module QUIC
 
     # :nodoc:
     #
-    # The peer has *size* more bytes, which end at *offset*.
+    # The peer has *size* more bytes, which end at *offset*. If there are none, it
+    # has the end, but maybe not yet everything before it.
     def acknowledge(offset : UInt64, size : UInt64) : Nil
       return if @write_state.reset?
       @unacknowledged -= size
+      @end_alone_acknowledged = true if size == 0
       if @end_sent && offset == @written
-        # If the end was sent by itself, so is its acknowledgement.
-        @end_acknowledged = true if !@end_sent_alone || size == 0
+        @end_acknowledged = true if @end_alone_acknowledged || !@end_sent_alone
       end
       @writers.wake if @unacknowledged <= @session.config.send_buffer_size // 2
     end
 
     # :nodoc:
     #
-    # Whether the peer has not acknowledged everything that was written.
-    def undelivered? : Bool
+    # Whether the peer has not acknowledged everything that was written, given
+    # whether *any* packets were not.
+    def undelivered?(any : Bool) : Bool
       return false if @write_state.reset? || !@attached
-      @unacknowledged > 0 || (@write_state.ending? && !@end_acknowledged)
+      return true if @unacknowledged > 0
+      return false if !@write_state.ending? || @end_acknowledged
+      # If the end was lost together with the data before it, both are sent again
+      # in one frame, and nobody tells that the acknowledgement was for both.
+      any || !@end_sent
     end
 
     # :nodoc:

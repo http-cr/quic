@@ -108,12 +108,12 @@ describe QUIC::Stream do
         {client, server, QUIC::StreamKind::Unidirectional, 2},
         {server, client, QUIC::StreamKind::Bidirectional, 1},
         {server, client, QUIC::StreamKind::Unidirectional, 3},
-      }.each do |from, to, kind, id|
+      }.each do |from, to, kind, expected|
         local = from.open_stream(kind)
         local << "x"
         remote = to.accept_stream(LIMIT).should_not be_nil
         {local, remote}.each do |stream|
-          stream.id.should eq id
+          stream.id.should eq expected
           stream.kind.should eq kind
         end
         local.local?.should be_true

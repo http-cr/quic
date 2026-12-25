@@ -1,12 +1,13 @@
 name: quic
 version: 1.0.0
 description: |
-  High-level QUIC transport protocol implementation for Crystal built on ngtcp2.
+  The QUIC transport protocol: clients and servers with streams that are IOs,
+  datagrams, and TLS 1.3.
 
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
-crystal: '>= 1.17.1'
+crystal: '>= 1.19.0'
 
 license: MIT
 

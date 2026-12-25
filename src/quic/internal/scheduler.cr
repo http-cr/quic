@@ -83,10 +83,12 @@ module QUIC
 
     # The stream to send next. Unless *data*, one that only wants to end.
     def next?(*, data : Bool) : Stream?
-      if stream = @ending.first?
-        return stream
+      ending = @ending.first?
+      return ending if ending || !data
+      @levels.each do |level|
+        first = level.first?
+        return first if first
       end
-      @levels.each { |level| level.first?.try { |stream| return stream } } if data
     end
 
     # Lets others go first after *stream*, which `#next?` returned, has sent.

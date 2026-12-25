@@ -59,7 +59,9 @@ module QUIC
     @draining = 0
 
     private def delivered? : Bool
-      @queued_datagrams.empty? && @streams.each_value.none?(&.undelivered?)
+      return false unless @queued_datagrams.empty?
+      in_flight = connection?.try(&.stats.bytes_in_flight) != 0
+      @streams.each_value.none?(&.undelivered?(in_flight))
     end
 
     # Whether the connection is over.

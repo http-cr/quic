@@ -1,250 +1,281 @@
 # QUIC
 
-A Crystal shard providing high-level QUIC transport protocol support via [ngtcp2](https://github.com/http-cr/ngtcp2).
+The QUIC transport protocol (RFC 9000, 9001, 9002, 9221, 9369) for Crystal:
+connections over UDP with TLS 1.3 and many independent streams, each of which is an
+`IO`. Built on [ngtcp2](https://github.com/http-cr/ngtcp2).
 
-QUIC is a modern transport protocol that provides multiplexed streams, built-in encryption (TLS 1.3), and connection migration over UDP. This shard offers both high-level convenience APIs (`QUIC::Client`, `QUIC::Server`) and low-level control (`QUIC::Session`, `QUIC::Endpoint`) when needed.
-
-## Features
-
-- **Client and Server** - High-level `QUIC::Client` and `QUIC::Server` APIs
-- **Multiplexed Streams** - Efficient concurrent data transfers over a single connection
-- **Bidirectional and Unidirectional Streams** - Flexible data flow patterns
-- **0-RTT Resumption** - Fast reconnection with session tickets
-- **Connection Migration** - Seamlessly switch network paths (WiFi to cellular)
-- **TLS 1.3 Integration** - Built-in encryption via OpenSSL (`OpenSSL::SSL::Context`)
-- **IO Interface** - Streams implement Crystal's `IO` for familiar read/write operations
-- **Session Handlers** - Middleware pattern for processing streams and sessions
-- **Datagrams** - Unreliable QUIC DATAGRAM frame delivery (RFC 9221)
+- `QUIC::Client` and `QUIC::Server` for any application protocol (ALPN)
+- Certificates are verified by default, or by your own code (pinning)
+- Streams with backpressure in both directions, priorities, resets with codes, and
+  timeouts
+- Unreliable datagrams
+- Errors that tell why a connection ended, and wake everyone who waits for it
+- Session resumption and early data (0-RTT)
+- Migration to other networks, NAT rebinding, IPv6, "happy eyeballs"
+- Address validation (Retry), stateless reset, version negotiation, path MTU
+  discovery, key update
 
 ## Installation
-
-### System Dependencies
-
-The `http-cr/ngtcp2` shard requires OpenSSL 3.5+ (with QUIC support) and builds or links against `libngtcp2` and `libngtcp2_crypto_ossl`.
-
-**macOS (via Homebrew):**
-```bash
-brew install openssl@3
-```
-
-**Linux (Debian/Ubuntu):**
-Install OpenSSL 3.5+ development headers (`libssl-dev`) and C build tools (`cmake`, `pkg-config`).
-
-### Add to shard.yml
 
 ```yaml
 dependencies:
   quic:
     github: http-cr/quic
+    version: ~> 1.0
 ```
 
-Then run:
+Requires Crystal 1.19 or later, Linux or macOS. `shards install` uses the system's
+OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
+needs a C compiler, CMake and Perl. See the
+[ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
 
-```bash
-shards install
-```
+## Usage
 
-## Quick Start
-
-### Simple Client
+This program is a server and its client. It needs a certificate for `localhost`,
+and that of the authority that issued it.
 
 ```crystal
 require "quic"
 
-# Connect to a QUIC server (blocks until handshake completes)
-client = QUIC::Client.connect("127.0.0.1", 4433) do |c|
-  c.alpn = ["h3"]
-  c.verify_mode = OpenSSL::SSL::VerifyMode::NONE # For self-signed local certs
-end
+context = OpenSSL::SSL::Context::Server.new
+context.certificate_chain = "server.crt"
+context.private_key = "server.key"
 
-# Open a bidirectional stream (streams implement Crystal's IO)
-stream = client.new_stream
-stream.puts "Hello, QUIC!"
-stream.flush
-
-# Read response
-if response = stream.gets
-  puts "Received: #{response}"
-end
-
-stream.close
-client.close
-```
-
-### Simple Server
-
-```crystal
-require "quic"
-
-# Create OpenSSL server context with certificate, key, and ALPN
-ssl_context = OpenSSL::SSL::Context::Server.new
-ssl_context.certificate_chain = "examples/certs/server.crt"
-ssl_context.private_key = "examples/certs/server.key"
-ssl_context.alpn_protocols = ["h3"]
-
-# Create server with a stream handler block (spawned per stream)
-server = QUIC::Server.new do |stream, context|
-  puts "New stream #{stream.id} from #{context.session.remote_address}"
-
-  buffer = Bytes.new(4096)
-  while (bytes_read = stream.read(buffer)) > 0
-    stream.write(buffer[0, bytes_read])
-    stream.flush
-  end
-  stream.close
-end
-
-address = server.bind("0.0.0.0", 4433, ssl_context)
-puts "QUIC server listening on #{address}"
-server.listen
-```
-
-### Using Session Handlers (Middleware Pattern)
-
-```crystal
-require "quic"
-
-class EchoHandler
-  include QUIC::Handler
-
-  def call(context : QUIC::Context) : Nil
-    stream = context.stream
-
-    buffer = Bytes.new(4096)
-    while (bytes_read = stream.read(buffer)) > 0
-      stream.write(buffer[0, bytes_read])
-      stream.flush
+server = QUIC::Server.new(context)
+server.handle("shout") do |session|
+  # Until the connection is over.
+  while stream = session.accept_stream
+    spawn do
+      stream << stream.gets_to_end.upcase
+    rescue error : IO::Error
+      # The client went away, or reset the stream.
+    ensure
+      stream.close
     end
-    stream.close
+  end
+end
+address = server.bind("localhost", 0)
+spawn { server.listen }
 
-    call_next(context)
+context = OpenSSL::SSL::Context::Client.new
+context.ca_certificates = "ca.crt"
+
+client = QUIC::Client.new(alpn: {"shout"}, tls: context)
+client.connect("localhost", address.port) do |session|
+  session.open_stream do |stream|
+    stream << "hello"
+    stream.close_write # The server waits for the end.
+    puts stream.gets_to_end
   end
 end
 
-ssl_context = OpenSSL::SSL::Context::Server.new
-ssl_context.certificate_chain = "examples/certs/server.crt"
-ssl_context.private_key = "examples/certs/server.key"
-ssl_context.alpn_protocols = ["h3"]
-
-server = QUIC::Server.new([
-  QUIC::LogHandler.new,
-  EchoHandler.new,
-])
-server.listen("0.0.0.0", 4433, ssl_context)
+server.close
 ```
 
-## Advanced Features
+It prints:
 
-### 0-RTT Resumption (Fast Reconnection)
+```text
+HELLO
+```
+
+`shout` is the name of the application protocol, on which both sides have to agree.
+A server can have handlers for several.
+
+### Streams
+
+A `QUIC::Stream` is an `IO`. The two directions end separately: `#close_write` ends
+yours, and reading returns 0 (or nil) when the peer has ended its own. `#close` ends
+both. **Close every stream**, or the peer cannot open others after a while.
 
 ```crystal
-# First connection - complete handshake and save the session ticket
-client = QUIC::Client.connect("example.com", 443) do |c|
-  c.alpn = ["h3"]
-end
-client.wait_for_handshake
-ticket = client.session_ticket
-client.close
-
-# Subsequent connection - resume with 0-RTT
-client = QUIC::Client.connect("example.com", 443) do |c|
-  c.alpn = ["h3"]
-  c.zero_rtt = true
-  c.session_ticket = ticket
+def upload(session : QUIC::Session, file : IO) : String
+  session.open_stream do |stream|
+    IO.copy(file, stream) # Waits when the server is slow.
+    stream.close_write
+    stream.gets_to_end
+  end
+rescue error : QUIC::StopSending
+  "The server does not want it: #{error.code}"
+rescue error : QUIC::StreamReset
+  "The server gave up: #{error.code}"
+rescue error : QUIC::ConnectionError
+  "No connection: #{error.reason}"
 end
 ```
 
-### Connection Migration
+A reset never looks like the end of the stream. `QUIC::StreamKind::Unidirectional`
+streams go one way only.
 
 ```crystal
-client = QUIC::Client.connect("example.com", 443) do |c|
-  c.on_path_change do |old_path, new_path|
-    puts "Migrated from #{old_path} to #{new_path}"
+def push(session : QUIC::Session, data : Bytes) : Nil
+  stream = session.open_stream(:unidirectional)
+  # Goes first; and among its equals, does not take turns.
+  stream.priority = QUIC::Priority.new(0, incremental: false)
+  stream.write_timeout = 10.seconds
+  stream.write(data)
+  stream.close
+rescue IO::TimeoutError
+  stream.try &.reset(1)
+end
+```
+
+### Datagrams
+
+They arrive or not, in any order, and are not sent again.
+
+```crystal
+def ping(session : QUIC::Session) : Bool
+  session.send_datagram("ping".to_slice)
+  session.receive_datagram(timeout: 1.second) == "pong".to_slice
+rescue IO::TimeoutError
+  false
+end
+```
+
+`Session#max_datagram_size` tells how large they can be, and is nil if the peer does
+not support them. When the application is too slow, the oldest are dropped.
+
+### Trusting servers
+
+The certificate must be for the name given to `Client#connect`, or its
+`server_name`, and issued by an authority that the TLS context trusts. By default
+those are the authorities of the system. To trust a particular certificate instead:
+
+```crystal
+fingerprint = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".hexbytes
+client = QUIC::Client.new(alpn: {"shout"}, verify_certificate: ->(certificate : QUIC::Certificate) {
+  certificate.fingerprint == fingerprint
+})
+```
+
+TLS contexts are prepared for QUIC, so do not use them for anything else, like
+HTTPS over TCP.
+
+### Ending connections
+
+When a connection ends, everyone who waits wakes up: `#accept_stream` and
+`#receive_datagram` return nil, everything else raises `QUIC::ConnectionError`. Its
+`#reason`, also `Session#close_reason`, has the kind, the code and the message.
+
+`Session#close` ends the connection at once, and data on its way is lost. `#drain`
+waits until the peer has all of it. The block of `Client#connect` and the handlers of
+a server do both at the end.
+
+To stop a server gently:
+
+```crystal
+def stop(server : QUIC::Server) : Nil
+  server.stop_accepting
+  # Here, tell clients to finish, in the way of the application protocol.
+  server.drain(30.seconds)
+  server.close
+end
+```
+
+### Early data
+
+A client that comes back can send data together with the first packet. **An attacker
+can record such data, and make the server receive it again.** Use it only for what
+does no harm if done twice. The server has to allow it with `Config#early_data=`.
+
+```crystal
+def ask_quickly(client : QUIC::Client) : String?
+  client.connect("localhost", 4433, early_data: true) do |session|
+    ask = -> {
+      session.open_stream do |stream|
+        stream << "hello"
+        stream.close_write
+        stream.gets_to_end
+      end
+    }
+    begin
+      ask.call
+    rescue QUIC::EarlyDataRejected
+      # The server does not know the client any more. The handshake goes on.
+      session.wait_established
+      ask.call
+    end
   end
 end
-
-# Manual migration to a new local address
-new_local = Socket::IPAddress.new("192.168.1.100", 0)
-client.migrate_to(new_local)
 ```
 
-### Stream Types
+`Stream#early_data?` tells the server which streams could be such a replay. OpenSSL
+accepts each ticket only once per process, but several servers with the same ticket
+keys, or one that was restarted, cannot know.
+
+### Configuration
+
+`QUIC::Config` has the limits and timeouts, for `Client.new` and `Server.new`:
 
 ```crystal
-# Bidirectional stream (both peers can send/receive)
-bidi_stream = client.new_stream(:bidirectional)
-bidi_stream.write("Request".to_slice)
-bidi_stream.flush
-response = Bytes.new(1024)
-bytes_read = bidi_stream.read(response)
-
-# Unidirectional stream (only initiator sends)
-uni_stream = client.new_stream(:unidirectional)
-uni_stream.write("One-way message".to_slice)
-uni_stream.finish
+config = QUIC::Config.new
+config.max_streams_bidi = 1000                 # that the peer may have open
+config.idle_timeout = 1.minute                 # without hearing of the peer
+config.keep_alive_interval = 20.seconds        # keeps NATs open; off by default
+config.max_connections = 50_000                # of a server
+config.secret = QUIC::TokenSecret.new(Bytes.new(32)) # stateless resets after a restart
 ```
 
-### Datagrams (RFC 9221)
+What a peer can make the application hold is bounded by `stream_window` and
+`connection_window`, `max_streams_bidi` and `max_streams_uni`,
+`datagram_receive_queue` and `packet_queue`, all per connection.
+
+## Concurrency
+
+All methods can be called from any fiber, also in parallel. Every connection has a
+fiber that does its work, and a lock that nobody holds while waiting. So a slow
+handler, certificate verifier or connection does not hold up any other.
+
+With several threads in the execution context, connections are spread over them,
+while a single connection does not get faster:
 
 ```crystal
-client.on_datagram do |data|
-  puts "Received datagram: #{String.new(data)}"
-end
-
-client.send_datagram("ping".to_slice)
+Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
 
-## Examples
+Before Crystal 1.22, compile with `-Dpreview_mt -Dexecution_context` for this.
 
-Generate self-signed certificates for local testing:
+## Limitations
 
-```bash
-bash examples/generate_certs.sh
-```
-
-Then run the echo server and client in separate terminals:
-
-```bash
-crystal run examples/simple_server.cr -- 4433
-crystal run examples/simple_client.cr -- 127.0.0.1 4433
-```
+- No Windows.
+- A server bound to `0.0.0.0` or `::` answers from the address that the system
+  prefers. If the machine has several, bind to each.
+- Packets are sent one by one, without segmentation offload, and without ECN marks.
+- Servers cannot announce a preferred address.
+- The end of a connection by a client that is not established yet carries no
+  application code (RFC 9000 section 10.2.3).
 
 ## Development
 
-### Running Tests
-
-```bash
+```sh
+shards install
 crystal spec
+crystal tool format --check src spec tools
+ameba src spec tools
 ```
 
-### Code Quality
+The specs use UDP sockets of the loopback interface, and a proxy that loses,
+duplicates and reorders packets. They also run the examples in this file and in the
+documentation.
 
-```bash
-# Format code
-crystal tool format
-
-# Run linter
-ameba
-
-# Generate documentation
-crystal docs
-```
+| Tool | |
+|---|---|
+| `tools/interop.sh` | tests against [aioquic](https://github.com/aiortc/aioquic) in both directions |
+| `tools/soak.cr` | thousands of connections on several threads, looking for leaks and damaged data |
+| `tools/benchmark.cr` | measures throughput, latency, memory and idle CPU time |
 
 ## Contributing
 
 1. Fork it (<https://github.com/http-cr/quic/fork>)
 2. Create your feature branch (`git checkout -b my-new-feature`)
-3. Write tests for your changes
-4. Ensure all tests pass (`crystal spec`)
-5. Format code (`crystal tool format`) and run `ameba`
-6. Commit your changes (`git commit -am 'Add some feature'`)
-7. Push to the branch (`git push origin my-new-feature`)
-8. Create a new Pull Request
-
-## License
-
-MIT
+3. Commit your changes with specs (`git commit -am 'Add some feature'`)
+4. Push to the branch (`git push origin my-new-feature`)
+5. Create a new pull request
 
 ## Contributors
 
-- [Stephen Belanger](https://github.com/qard) - creator and maintainer
+- [Stephen Belanger](https://github.com/Qard) - creator and maintainer
+
+## License
+
+MIT, see [LICENSE](LICENSE).

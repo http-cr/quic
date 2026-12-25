@@ -146,14 +146,22 @@ module QUIC
       tls = Ngtcp2::ServerTLS.new(@context, alpn: alpn, early_data: config.early_data?)
       unless @contexts.empty?
         @contexts.each_value { |context| @tls << Ngtcp2::ServerTLS.new(context, alpn: alpn, early_data: config.early_data?) }
-        @context.on_server_name { |name| context_for(name.downcase) }
+        Server.choose_context(@context, @contexts)
       end
       handlers = @handlers
       ServerEndpoint.new(config, tls) { |session| handlers[session.alpn].call(session) }
     end
 
-    private def context_for(name : String) : OpenSSL::SSL::Context::Server?
-      @contexts[name]? || name.index('.').try { |dot| @contexts["*#{name[dot..]}"]? }
+    # :nodoc:
+    #
+    # Makes *context* give way to that of the requested host. In a method of its
+    # own because the block must not refer to anything that refers to *context*,
+    # like a handler, or it would never be finalized.
+    def self.choose_context(context, hosts : Hash(String, OpenSSL::SSL::Context::Server)) : Nil
+      context.on_server_name do |name|
+        name = name.downcase
+        hosts[name]? || name.index('.').try { |dot| hosts["*#{name[dot..]}"]? }
+      end
     end
 
     # The sessions that are not over.

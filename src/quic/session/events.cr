@@ -61,6 +61,8 @@ module QUIC
     private def handshake_completed(connection) : Nil
       @peer_certificate = connection.peer_certificate
       @peer_transport_params = connection.remote_transport_params
+      @version = connection.version
+      @resumed = connection.session_resumed?
       @early_data_status = connection.early_data_status
       connection.keep_alive_timeout = @config.keep_alive_interval
       connection.submit_new_token(@config.secret.address_token(connection.path.remote)) if server?

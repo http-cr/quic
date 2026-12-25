@@ -46,6 +46,8 @@ module QUIC
     @server_name : String?
     @peer_certificate : Certificate?
     @peer_transport_params : TransportParams?
+    @version : UInt32?
+    @resumed = false
     @path : Ngtcp2::Path
     @stats : Stats?
 
@@ -98,6 +100,17 @@ module QUIC
     # The limits that the peer announced. Nil until the handshake is complete.
     def peer_transport_params : TransportParams?
       synchronize { @peer_transport_params }
+    end
+
+    # The QUIC version, for example `Ngtcp2::QUIC_V1`. Nil until the handshake is
+    # complete.
+    def version : UInt32?
+      synchronize { @version }
+    end
+
+    # Whether a session ticket saved the certificate part of the handshake.
+    def resumed? : Bool
+      synchronize { @resumed }
     end
 
     # Round-trip times, congestion control and counters. When the connection is

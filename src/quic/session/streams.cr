@@ -33,7 +33,7 @@ module QUIC
           return if @close_reason
           wait(@acceptors, deadline) || raise IO::TimeoutError.new("Accept timed out")
         end
-        @accepted.shift.tap { |stream| released = stream.accept }
+        @accepted.shift.tap { |accepted| released = accepted.accept }
       end
       wake if released
       stream

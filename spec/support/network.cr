@@ -19,7 +19,10 @@ class Network
   @front : UDPSocket
   @clients = {} of Socket::IPAddress => UDPSocket
 
-  def initialize(@server_port : Int32, seed = 1)
+  # Where packets of clients go that were not heard of before, or after `#rebind`.
+  property server_port : Int32
+
+  def initialize(@server_port, seed = 1)
     @random = Random.new(seed)
     @front = bind
     @port = @front.local_address.port

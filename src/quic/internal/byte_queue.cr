@@ -40,7 +40,7 @@ module QUIC
     private def fill(data : Bytes) : Bytes
       size = Math.min(data.size, @spare.size)
       data[0, size].copy_to(@spare)
-      if (last = @chunks.pop?)
+      if last = @chunks.pop?
         @chunks.push(last.to_unsafe.to_slice(last.size + size))
       else
         @chunks.push(@spare[0, size])

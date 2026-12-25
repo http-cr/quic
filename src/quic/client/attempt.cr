@@ -52,6 +52,9 @@ module QUIC
         raise error unless other
         settings = @config.settings
         settings.original_version = version
+        # To verify that the choice would have been the same without an attacker
+        # that forges the list of the server.
+        settings.preferred_versions = @config.versions.select { |candidate| Ngtcp2.supported_version?(candidate) }
         open(other, nil, settings)
       end
 
