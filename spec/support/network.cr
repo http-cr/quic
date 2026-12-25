@@ -31,7 +31,8 @@ class Network
       forward(@front) do |data, client|
         next if (only = @only_client) && only != client
         socket = @clients_mutex.synchronize { @clients[client] ||= connect(client) }
-        pass(true, data) { |packet| socket.send(packet) }
+        server = Socket::IPAddress.new("127.0.0.1", @server_port)
+        pass(true, data) { |packet| socket.send(packet, server) }
       end
     end
   end
@@ -72,7 +73,6 @@ class Network
 
   private def connect(client : Socket::IPAddress) : UDPSocket
     socket = bind
-    socket.connect("127.0.0.1", @server_port)
     spawn(name: "Network") do
       forward(socket) { |data| pass(false, data) { |packet| @front.send(packet, client) } }
     end

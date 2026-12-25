@@ -12,7 +12,13 @@ module QUIC
 
     getter local_address : Socket::IPAddress
 
+    # What `#read` waits for: *socket*, or another file descriptor of it.
+    @reader : UDPSocket
+    # For replacing the reader, and closing.
+    @mutex = Sync::Mutex.new
+
     def initialize(@socket : UDPSocket)
+      @reader = @socket
       @local_address = @socket.local_address
     end
 
@@ -45,9 +51,13 @@ module QUIC
       count = errors = 0
       until @socket.closed?
         begin
-          size, remote = @socket.receive(buffer)
-          errors = 0
-          receiver.receive(self, buffer[0, size], remote)
+          if packet = @reader.receive?(buffer)
+            size, remote = packet
+            errors = 0
+            receiver.receive(self, buffer[0, size], remote)
+          else
+            renew_reader
+          end
         rescue error : IO::Error
           return if @socket.closed?
           # Reports about earlier packets, like ECONNREFUSED.
@@ -59,13 +69,26 @@ module QUIC
       end
     end
 
+    # Lets the event loop forget that there was an error.
+    private def renew_reader : Nil
+      @mutex.synchronize do
+        return if @socket.closed?
+        previous = @reader
+        @reader = @socket.duplicate
+        previous.close unless previous.same?(@socket)
+      end
+    end
+
     # Sends a packet. Errors count as packet loss, which QUIC recovers from.
     def transmit(data : Bytes, path : Ngtcp2::Path) : Errno
       @socket.transmit(data, path)
     end
 
     def close : Nil
-      @socket.close
+      @mutex.synchronize do
+        @socket.close
+        @reader.close
+      end
     end
   end
 end
