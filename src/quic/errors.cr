@@ -55,7 +55,7 @@ module QUIC
   end
 
   # What was waited for is not wanted any more. See the *cancel* argument of
-  # `Session#open_stream`, `Session#send_datagram` and `Stream#wait_closed`.
+  # `Session#open_stream` and `Session#send_datagram`.
   class Cancelled < Error
     def initialize(message = "Waiting was cancelled")
       super

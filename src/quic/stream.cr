@@ -372,11 +372,10 @@ module QUIC
     #   does not want to receive any more. Data that was received before is not
     #   needed to notice this, and does not have to be read.
     # * Raises `ConnectionError` if the connection ends before.
-    # * Raises `IO::TimeoutError` if nothing of this happens within *timeout*, and
-    #   `Cancelled` if not before *cancel* is closed.
+    # * Raises `IO::TimeoutError` if nothing of this happens within *timeout*.
     #
     # After `#close`, it returns when the peer has what was written.
-    def wait_closed(timeout : Time::Span? = nil, *, cancel : Channel(Nil)? = nil) : Nil
+    def wait_closed(timeout : Time::Span? = nil) : Nil
       deadline = timeout.try { |span| Time.instant + span }
       @session.synchronize do
         loop do
@@ -385,7 +384,7 @@ module QUIC
           return if @over
           check_connection
           watchers = @watchers ||= Waiters.new
-          @session.wait(watchers, deadline, cancel) || raise IO::TimeoutError.new("The stream is not over")
+          @session.wait(watchers, deadline) || raise IO::TimeoutError.new("The stream is not over")
         end
       end
     end
