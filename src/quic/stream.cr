@@ -65,14 +65,19 @@ module QUIC
     @reset_code : UInt64?
     # Bytes read for which the peer got no new credit yet.
     @credit = 0
+    # How many bytes the peer may send before the application reads them.
+    @window : Int64
+    @window_extended_at : UInt64?
 
     # What was not given to ngtcp2 yet.
     @outgoing = ByteQueue.new
     @writers = Waiters.new
     @write_state = WriteState::Open
     @stop_code : UInt64?
-    # Bytes in *outgoing*, or sent and not acknowledged.
-    @unacknowledged = 0_i64
+    # Bytes that were sent and not acknowledged, also if the stream was reset.
+    @in_flight = 0_i64
+    # Memory reserved for *outgoing* and *in_flight*, beyond what is guaranteed.
+    @reserved = 0_i64
     @written = 0_i64
     @end_sent = false
     # Whether the end was in a frame of its own.
@@ -118,6 +123,7 @@ module QUIC
     def initialize(@session : Session, @id : Int64)
       @counted = !local?
       @accepted = local?
+      @window = @session.config.stream_window.to_i64
       @read_state = ReadState::Done unless readable?
       @write_state = WriteState::Reset unless writable?
     end
@@ -210,25 +216,30 @@ module QUIC
     private def consumed(size : Int32) : Bool
       released = @incoming.empty? && @read_state.received? && finish_reading
       @credit += size
-      threshold = @session.credit_threshold
-      worthwhile = @credit >= threshold && @attached && @read_state.open?
-      if worthwhile
-        @session.extend_stream_window(self, @credit)
-        @credit = 0
-      end
-      @session.credit(size) || worthwhile || released
+      # Smaller amounts are not worth a packet.
+      extended = @credit > @window // 4 && @attached && @read_state.open?
+      extend_window if extended
+      @session.taken(size) || extended || released
+    end
+
+    private def extend_window : Nil
+      now = Ngtcp2.timestamp
+      growth = @session.window_growth(@window, @window_extended_at, now)
+      @session.extend_stream_window(self, @credit + growth)
+      @window += growth
+      @window_extended_at = now
+      @credit = 0
     end
 
     # Copies *slice*, to be sent as soon as possible. Waits while
-    # `Config#send_buffer_size` bytes are not acknowledged by the peer.
+    # `Config#send_buffer_size` bytes could not be sent yet, because the peer does not
+    # take them, or not as fast. See also `Config#memory_limit`.
     def write(slice : Bytes) : Nil
       raise IO::Error.new("Stream cannot be written") unless writable?
       until slice.empty?
         @session.synchronize do
-          room = wait_writable
-          size = Math.min(room, slice.size.to_i64).to_i32
+          size = wait_writable(slice.size)
           @outgoing.push(slice[0, size])
-          @unacknowledged += size
           @written += size
           slice += size
           @session.schedule(self)
@@ -237,19 +248,53 @@ module QUIC
       end
     end
 
-    # Returns how many bytes can be written.
-    private def wait_writable : Int64
+    # Returns how many of *size* bytes can be written.
+    private def wait_writable(size : Int32) : Int32
       deadline = nil
+      timed_out = false
       loop do
         @stop_code.try { |code| raise StopSending.new(code) }
         raise IO::Error.new("Closed stream") if @closed || @write_state.ending?
         check_connection
         raise IO::Error.new("Stream was reset") if @write_state.reset?
-        room = @session.config.send_buffer_size.to_i64 - @unacknowledged
+        room = room_for(size)
         return room if room > 0
+        raise IO::TimeoutError.new("Write timed out") if timed_out
         deadline ||= @write_timeout.try { |timeout| Time.instant + timeout }
-        @session.wait(@writers, deadline) || raise IO::TimeoutError.new("Write timed out")
+        # Writers are not woken for small amounts of room, so look again.
+        timed_out = !@session.wait(@writers, deadline)
       end
+    end
+
+    # Returns how many of *size* bytes there is room for, and reserves memory for them.
+    private def room_for(size : Int32) : Int32
+      size = Math.min(size.to_i64, @session.config.send_buffer_size.to_i64 - @outgoing.bytesize)
+      return 0 unless size > 0
+      covered = Session::GUARANTEED_SEND_BUFFER + @reserved - unacknowledged
+      if covered < size
+        reserved = @session.reserve(self, size - Math.max(covered, 0_i64))
+        @reserved += reserved
+        size = Math.max(covered, 0_i64) + reserved
+      end
+      size.to_i32
+    end
+
+    private def unacknowledged : Int64
+      @outgoing.bytesize + @in_flight
+    end
+
+    # Gives back the memory that is not needed any more.
+    private def give_back_memory : Nil
+      excess = @reserved - Math.max(unacknowledged - Session::GUARANTEED_SEND_BUFFER, 0_i64)
+      return unless excess > 0
+      @reserved -= excess
+      @session.give_back(excess)
+    end
+
+    # How many bytes `#write` has taken so far. If it raises, for example after
+    # `#write_timeout`, this tells how much of the data was written nevertheless.
+    def bytes_written : Int64
+      @session.synchronize { @written }
     end
 
     private def check_connection : Nil
@@ -281,6 +326,7 @@ module QUIC
         @closed = true
         finish_writing if writable?
         abandon_reading(0_u64)
+        @session.forget_watched(self)
         @readers.wake
         @writers.wake
       end
@@ -355,15 +401,21 @@ module QUIC
       if @read_state.open? && @attached
         @session.connection?.try(&.shutdown_stream_read(@id, code))
       end
-      @session.credit(@incoming.bytesize)
-      @incoming.clear
+      drop_incoming
       finish_reading
+    end
+
+    private def drop_incoming : Nil
+      size = @incoming.bytesize
+      @incoming.clear
+      @session.taken(size)
     end
 
     # Returns whether the session has something to send because of this.
     private def finish_reading : Bool
       @end_received = true if @read_state.received?
       @read_state = ReadState::Done
+      @session.return_growth(@window - @session.config.stream_window)
       release
     end
 
@@ -379,7 +431,7 @@ module QUIC
     private def discard_outgoing : Nil
       @write_state = WriteState::Reset
       @outgoing.clear
-      @unacknowledged = 0
+      give_back_memory
       @session.unschedule(self)
       @writers.wake
     end
@@ -399,30 +451,42 @@ module QUIC
     end
 
     # :nodoc:
-    def receive(data : Bytes, fin : Bool, early : Bool) : Nil
+    #
+    # Whether reading would not wait. After the end of the connection, only data counts.
+    def readable_now? : Bool
+      return true unless @incoming.empty?
+      !@read_state.open? && @session.connection? != nil
+    end
+
+    # :nodoc:
+    #
+    # Returns whether the data is kept.
+    def receive(data : Bytes, fin : Bool, early : Bool) : Bool
       @early_data ||= early
-      unless @read_state.open?
-        @session.credit(data.size)
-        return
-      end
+      return false unless @read_state.open?
       @incoming.push(data)
       @read_state = ReadState::Received if fin
       finish_reading if fin && @incoming.empty?
-      @readers.wake
+      wake_readers
+      true
     end
 
     # :nodoc:
     def receive_reset(code : UInt64) : Nil
       return unless @read_state.open?
       @reset_code = code
-      @session.credit(@incoming.bytesize)
-      @incoming.clear
+      drop_incoming
       finish_reading
       wake_all
     end
 
-    private def wake_all : Nil
+    private def wake_readers : Nil
       @readers.wake
+      @session.readable(self)
+    end
+
+    private def wake_all : Nil
+      wake_readers
       @writers.wake
       @watchers.try(&.wake)
     end
@@ -462,10 +526,32 @@ module QUIC
     # *losses* packets of the stream were lost.
     def sent(size : Int32, fin : Bool, losses : UInt64) : Nil
       @outgoing.skip(size)
+      add_in_flight(size.to_i64)
+      # Not for every packet, but early enough to always have something to send.
+      @writers.wake if @outgoing.bytesize <= @session.config.send_buffer_size // 2
       return unless fin
       @end_sent = true
       @end_sent_alone = size == 0
       @losses_before_end = losses
+    end
+
+    private def add_in_flight(size : Int64) : Nil
+      @in_flight += size
+      @session.add_in_flight(size)
+    end
+
+    # :nodoc:
+    #
+    # How many bytes wait to be sent.
+    def unsent : Int64
+      @outgoing.bytesize
+    end
+
+    # :nodoc:
+    #
+    # There may be memory for more data.
+    def wake_writers : Nil
+      @writers.wake
     end
 
     # :nodoc:
@@ -478,14 +564,13 @@ module QUIC
     # The peer has *size* more bytes, which end at *offset*. If there are none, it
     # has the end, but maybe not yet everything before it.
     def acknowledge(offset : UInt64, size : UInt64) : Nil
+      add_in_flight(-size.to_i64)
+      give_back_memory
       return if @write_state.reset?
-      @unacknowledged -= size
       @end_alone_acknowledged = true if size == 0
       if @end_sent && offset == @written
         @end_acknowledged = true if @end_alone_acknowledged || !@end_sent_alone
       end
-      # Not for every packet, but early enough for the buffer to stay full.
-      @writers.wake if @unacknowledged <= @session.config.send_buffer_size // 8 * 7
     end
 
     # :nodoc:
@@ -498,7 +583,7 @@ module QUIC
     # the number of packets of the stream that were lost before the end was sent.
     def undelivered?(& : UInt64 -> Bool) : Bool
       return false if @write_state.reset? || !@attached
-      return true if @unacknowledged > 0
+      return true if unacknowledged > 0
       return false if !@write_state.ending? || @end_acknowledged
       !@end_sent || !yield(@losses_before_end)
     end
@@ -514,7 +599,8 @@ module QUIC
       @over = !rejected
       @end_acknowledged = !rejected && !@write_state.reset?
       @outgoing.clear
-      @unacknowledged = 0
+      add_in_flight(-@in_flight)
+      give_back_memory
       release
       wake_all
     end
@@ -525,7 +611,8 @@ module QUIC
     def disconnect : Nil
       @attached = false
       @outgoing.clear
-      @unacknowledged = 0
+      # The session gives back the memory of all streams at once.
+      @in_flight = @reserved = 0_i64
       wake_all
     end
   end

@@ -7,6 +7,9 @@ module QUIC
     # Buffers for packets.
     abstract def batches : BatchPool
 
+    # Memory for data in streams.
+    abstract def budget : MemoryBudget
+
     # Sends a packet along *path*.
     abstract def transmit(data : Bytes, path : Ngtcp2::Path) : Nil
 

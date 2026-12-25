@@ -5,8 +5,6 @@ module QUIC
     @accepted = Deque(Stream).new
     @acceptors = Waiters.new
     @openers = Waiters.new
-    # Bytes read for which the peer got no credit yet.
-    @credit = 0_i64
 
     # Waits until the peer opens a stream, and returns it. Returns nil when the
     # connection is over, after all streams that the peer had opened were taken.
@@ -90,9 +88,6 @@ module QUIC
     # The rest is for `Stream`, which calls it with the lock held.
 
     # :nodoc:
-    getter credit_threshold : Int32
-
-    # :nodoc:
     def schedule(stream : Stream) : Nil
       @scheduler.update(stream)
     end
@@ -109,18 +104,6 @@ module QUIC
       @scheduler.remove(stream)
       yield
       @scheduler.update(stream)
-    end
-
-    # :nodoc:
-    #
-    # Lets the peer send *size* more bytes, sooner or later. Returns whether it
-    # is worth a packet.
-    def credit(size : Int) : Bool
-      @credit += size
-      return false if @credit < @credit_threshold
-      connection?.try(&.extend_max_offset(@credit))
-      @credit = 0
-      true
     end
 
     # :nodoc:

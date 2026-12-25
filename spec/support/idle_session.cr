@@ -3,6 +3,7 @@ module Fixtures
   class Endpoint
     include QUIC::Endpoint
     getter batches : QUIC::BatchPool = QUIC::BatchPool.new(1452)
+    getter budget : QUIC::MemoryBudget = QUIC::MemoryBudget.new(1_000_000)
     getter packets = [] of Bytes
 
     def transmit(data : Bytes, path : Ngtcp2::Path) : Nil

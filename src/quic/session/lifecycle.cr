@@ -248,8 +248,9 @@ module QUIC
       @scheduler.clear
       @streams.each_value(&.disconnect)
       @streams.clear
+      close_account
       @queued_datagrams.clear
-      {@changes, @acceptors, @openers, @datagram_receivers, @datagram_senders}.each(&.wake)
+      {@changes, @acceptors, @openers, @datagram_receivers, @datagram_senders, @arrival_waiters}.each(&.wake)
     end
   end
 end

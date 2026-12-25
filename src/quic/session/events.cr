@@ -28,11 +28,8 @@ module QUIC
       end
       callbacks.on_stream_open { |connection, id| stream_opened(connection, id) }
       callbacks.on_stream_data do |_, id, data, fin, _, early|
-        if stream = @streams[id]?
-          stream.receive(data, fin, early)
-        else
-          credit(data.size)
-        end
+        stream = @streams[id]?
+        arrived(data.size, kept: stream.try(&.receive(data, fin, early)) || false)
       end
       callbacks.on_stream_reset { |_, id, _, code| @streams[id]?.try(&.receive_reset(code)) }
       callbacks.on_stop_sending { |_, id, code| @streams[id]?.try(&.receive_stop(code)) }
@@ -99,6 +96,7 @@ module QUIC
       @streams[id] = stream
       @accepted.push(stream)
       @acceptors.wake
+      @arrival_waiters.wake
     end
 
     private def early_data_rejected : Nil

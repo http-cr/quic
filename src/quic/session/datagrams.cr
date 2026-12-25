@@ -80,6 +80,7 @@ module QUIC
       end
       @received_datagrams.push(data.dup)
       @datagram_receivers.wake
+      @arrival_waiters.wake
     end
   end
 end

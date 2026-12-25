@@ -15,6 +15,7 @@ module QUIC
     TOKEN_LIFETIME = 1.day
 
     getter batches : BatchPool
+    getter budget : MemoryBudget
     getter router = Router.new
 
     @settings : Ngtcp2::Settings
@@ -35,6 +36,7 @@ module QUIC
 
     def initialize(@config : Config, @tls : Ngtcp2::ServerTLS, &@handler : Session ->)
       @batches = BatchPool.new(@config.max_udp_payload_size)
+      @budget = MemoryBudget.new(@config.memory_limit)
       @settings = @config.settings
       @transport_params = @config.transport_params
     end

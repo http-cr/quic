@@ -1,11 +1,12 @@
 require "../spec_helper"
 
 # What the peer of a stream that is only reset does.
-private def limited_config(stream_window = 262_144, connection_window = 1_048_576, streams = 128) : QUIC::Config
+private def limited_config(stream_window = 262_144, connection_window = 524_288, streams = 128, memory_limit = 536_870_912_i64) : QUIC::Config
   config = QUIC::Config.new
   config.stream_window = config.max_stream_window = stream_window
   config.connection_window = config.max_connection_window = connection_window
   config.max_streams_bidi = config.max_streams_uni = streams
+  config.memory_limit = memory_limit
   config
 end
 
@@ -287,6 +288,15 @@ describe QUIC::Stream do
       end
     end
 
+    it "tells how much was written before a timeout" do
+      with_sessions(server_config: limited_config(stream_window: 50_000)) do |client, server|
+        local, _ = stream_pair(client, server)
+        local.write_timeout = 50.milliseconds
+        expect_raises(IO::TimeoutError) { local.write(Bytes.new(1_000_000)) }
+        local.bytes_written.should eq 50_000 + client.config.send_buffer_size
+      end
+    end
+
     it "does not block other streams if one is not read" do
       with_sessions(server_config: limited_config(stream_window: 50_000)) do |client, server|
         stuck, _ = stream_pair(client, server)
@@ -298,7 +308,7 @@ describe QUIC::Stream do
     end
 
     it "ends streams while the connection window is full" do
-      with_sessions(server_config: limited_config(stream_window: 50_000, connection_window: 50_000)) do |client, server|
+      with_sessions(server_config: limited_config(stream_window: 50_000, connection_window: 50_000, memory_limit: 0)) do |client, server|
         first, first_remote = stream_pair(client, server)
         second, second_remote = stream_pair(client, server)
         first.write(Bytes.new(60_000))
@@ -310,7 +320,7 @@ describe QUIC::Stream do
 
     it "returns credit for data that nobody will read" do
       # Without this, the connection window would be used up after a few rounds.
-      with_sessions(server_config: limited_config(stream_window: 40_000, connection_window: 50_000)) do |client, server|
+      with_sessions(server_config: limited_config(stream_window: 40_000, connection_window: 50_000, memory_limit: 0)) do |client, server|
         10.times do |round|
           local, remote = stream_pair(client, server)
           local.write(Bytes.new(30_000))
@@ -345,7 +355,9 @@ describe QUIC::Stream do
 
   it "sends urgent data first" do
     # A window that is smaller than what waits makes streams compete.
-    with_sessions(server_config: limited_config(stream_window: 1_000_000, connection_window: 100_000)) do |client, server|
+    config = QUIC::Config.new
+    config.send_buffer_size = 500_000
+    with_sessions(client_config: config, server_config: limited_config(stream_window: 1_000_000, connection_window: 100_000, memory_limit: 0)) do |client, server|
       slow, slow_remote = stream_pair(client, server)
       fast, fast_remote = stream_pair(client, server)
       slow.priority = QUIC::Priority.new(7)

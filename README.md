@@ -257,11 +257,45 @@ config.max_connections = 50_000                # of a server
 config.secret = QUIC::TokenSecret.new(Bytes.new(32)) # stateless resets after a restart
 ```
 
-What a peer can make the application hold is bounded by `stream_window` and
-`connection_window`, `max_streams_bidi` and `max_streams_uni`,
-`datagram_receive_queue` and `packet_queue`, all per connection.
+#### Memory
+
+Data waits in memory if the application does not read it, or if the peer does not take
+what was written. Every stream has limits for both, so that a slow one holds up neither
+others nor the connection:
+
+| | Default | |
+|---|---|---|
+| `stream_window` | 256 KB | per stream, received and not read |
+| `max_stream_window` | 8 MB | the same, for streams that are read as fast as data arrives |
+| `connection_window` | 512 KB | per connection, on the way from the peer |
+| `max_connection_window` | 16 MB | the same for fast ones, and by how much the windows of all streams can grow together |
+| `send_buffer_size` | 128 KB | per stream, written and not sent |
+| `send_window` | 16 MB | per connection, sent and not acknowledged |
+| `memory_limit` | 512 MB | all of this together, for all connections of a server or client |
+
+`memory_limit` is what counts when many connections, or malicious ones, need a lot. A
+connection can take no more of it than it leaves for others: one alone gets half,
+and with ten that want everything each gets an eleventh. Every connection has
+`connection_window` for receiving and 4 KB per stream for sending in addition, so that
+it always gets on. A server holds at most
+
+    memory_limit + connections × (connection_window + streams × 4 KB)
+
+With the defaults, this is 512 MB and 1.5 MB for every connection that leaves 256
+streams unread and unsent. If that is too much for `max_connections`, 10 000 by default,
+lower the number of connections or streams, or the window. The garbage collector needs
+additional memory, usually about as much again.
+
+When the memory is used up, peers have to wait until the application has read what they
+sent before. Then a stream that is not read does hold up others of its connection.
+
+Datagrams and packets have limits of their own: `datagram_receive_queue`,
+`datagram_send_queue` and `packet_queue`, all per connection.
 
 ## Concurrency
+
+To save fibers, a single one can wait for new streams, datagrams, and data of some
+streams, with `Session#next_arrival`.
 
 All methods can be called from any fiber, also in parallel. Every connection has a
 fiber that does its work, and a lock that nobody holds while waiting. So a slow

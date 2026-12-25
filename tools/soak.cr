@@ -22,7 +22,7 @@ class Soak
   @used = Atomic(Int32).new(0)
 
   # How often each kind of use was completed.
-  getter counts = Array(Int32).new(8, 0)
+  getter counts = Array(Int32).new(9, 0)
   @counts_mutex = Sync::Mutex.new
 
   def initialize
@@ -93,7 +93,8 @@ class Soak
         session.open_stream.write(PAYLOAD)
       when 6
         raise "Damaged datagram" unless echo_datagram(session) == PAYLOAD[0, 100]
-      when 7
+      when 7 then ignore_streams(session)
+      when 8
         # Closed by several fibers, while others are at work.
         3.times { spawn { session.open_stream(&.write(PAYLOAD)) rescue nil } }
         spawn { session.close(1) }
@@ -101,6 +102,21 @@ class Soak
       @counts_mutex.synchronize { @counts[kind] += 1 }
     ensure
       session.close
+    end
+  end
+
+  # The answers that nobody reads must not hold up another one.
+  private def ignore_streams(session) : Nil
+    streams = Array.new(20) do
+      session.open_stream.tap do |stream|
+        stream.write(PAYLOAD)
+        stream.close_write
+      end
+    end
+    exchange(session, PAYLOAD.size)
+    streams.each_with_index do |stream, index|
+      # Some are left to the end of the connection.
+      stream.close if index.odd?
     end
   end
 
@@ -138,7 +154,7 @@ class Soak
     concurrency.times do
       spawn do
         while (index = @used.add(1)) < count
-          use(index % 8)
+          use(index % 9)
         end
       rescue error
         errors.send(error)
@@ -189,6 +205,8 @@ class Soak
     Tools.wait_until("fibers end: #{Tools.fibers}") { Tools.fibers == 1 }
     routes = @server.@endpoint.try(&.router.size)
     abort "FAILED: #{routes} connection IDs are left" unless routes == 0
+    used = @server.@endpoint.try(&.budget.used)
+    abort "FAILED: #{used} bytes of the shared memory are taken" unless used == 0
   end
 
   def close : Nil

@@ -158,6 +158,8 @@ describe QUIC::Session do
     it "works while flow control stops all streams" do
       config = QUIC::Config.new
       config.connection_window = config.max_connection_window = 10_000
+      # So that data has to be read before more may come.
+      config.memory_limit = 0
       with_sessions(server_config: config) do |client, server|
         local, _ = stream_pair(client, server)
         local.write(Bytes.new(20_000))
@@ -414,7 +416,7 @@ describe QUIC::Session do
     it "does not wait for streams that are reset" do
       with_sessions do |client, server|
         local, _ = stream_pair(client, server)
-        local.write(Bytes.new(1_000_000))
+        local.write(Bytes.new(client.config.send_buffer_size))
         local.reset(0)
         client.drain(LIMIT).should be_true
       end

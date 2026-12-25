@@ -161,7 +161,7 @@ describe "QUIC with a lot to do" do
         remote = Socket::IPAddress.new("127.0.0.1", port)
         link = QUIC::Link.connect(remote, 100_000)
         path = Ngtcp2::Path.new(link.local_address, remote)
-        endpoint = QUIC::ClientEndpoint.new(Fixtures.client, batches, link, "", config)
+        endpoint = QUIC::ClientEndpoint.new(Fixtures.client, batches, QUIC::MemoryBudget.new(config.memory_limit), link, "", config)
         session = QUIC::Session.new(false, config, endpoint, path) do |callbacks|
           Ngtcp2::Connection.client(tls: tls, server_name: "localhost", path: path, callbacks: callbacks,
             settings: config.settings, transport_params: config.transport_params, scid: Ngtcp2::ConnectionID.new(Bytes.empty))

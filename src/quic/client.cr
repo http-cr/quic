@@ -46,6 +46,8 @@ module QUIC
     @settings : Ngtcp2::Settings
     @transport_params : Ngtcp2::TransportParams
     @batches : BatchPool
+    # :nodoc:
+    getter budget : MemoryBudget
     @verifier : (Certificate -> Bool)?
 
     # *alpn* are the application protocols to offer, best first. The *tls* context
@@ -61,6 +63,7 @@ module QUIC
       @settings = @config.settings
       @transport_params = @config.transport_params
       @batches = BatchPool.new(@config.max_udp_payload_size)
+      @budget = MemoryBudget.new(@config.memory_limit)
     end
 
     # Connects to *host*, a name or an address, and returns when the handshake is

@@ -64,7 +64,7 @@ module QUIC
 
       private def open(version, ticket, settings) : Session
         link = open_link
-        endpoint = ClientEndpoint.new(@client, @batches, link, @options.key, @config)
+        endpoint = ClientEndpoint.new(@client, @batches, @client.budget, link, @options.key, @config)
         path = Ngtcp2::Path.new(link.local_address, @address)
         session = Session.new(false, @config, endpoint, path, @verifier) do |callbacks|
           Ngtcp2::Connection.client(tls: @tls, server_name: @options.server_name, path: path, callbacks: callbacks,

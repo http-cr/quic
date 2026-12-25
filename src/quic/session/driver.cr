@@ -143,6 +143,7 @@ module QUIC
           establish
           @acceptors.wake
           @datagram_receivers.wake
+          @arrival_waiters.wake
         else
           # From here on, the same as if OpenSSL did not accept it.
           alert = 42_u8 # bad_certificate
@@ -154,6 +155,8 @@ module QUIC
     # Writes packets until there is nothing left to send, or nothing may be sent
     # for now. Returns whether there is more to do right away.
     private def send(connection, batch) : Bool
+      extend_window(connection)
+      feed_writers
       now = Ngtcp2.timestamp
       quantum = Math.min(connection.send_quantum, PacketBatch::QUANTUM)
       size = 0
@@ -209,7 +212,7 @@ module QUIC
 
     # Returns nil if there is no stream with something to send.
     private def write_stream(connection, buffer, now) : Ngtcp2::WriteResult?
-      return unless stream = @scheduler.next?(data: connection.max_data_left > 0)
+      return unless stream = @scheduler.next?(data: data_allowed?(connection))
       data, fin = stream.next_data
       result = connection.write_stream(buffer, stream.id, data, now, fin: fin, more: true)
       case result.status

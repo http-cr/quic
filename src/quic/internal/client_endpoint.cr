@@ -7,13 +7,14 @@ module QUIC
     include Receiver
 
     getter batches : BatchPool
+    getter budget : MemoryBudget
     getter session : Session?
 
     @mutex = Sync::Mutex.new
     @links : Array(Link)
     @finished = false
 
-    def initialize(@client : Client, @batches, link : Link, @key : String, @config : Config)
+    def initialize(@client : Client, @batches, @budget, link : Link, @key : String, @config : Config)
       @links = [link]
     end
 

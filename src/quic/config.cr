@@ -48,24 +48,42 @@ module QUIC
     setting max_streams_uni, Int32, 128, !value.negative?
 
     # How many bytes the peer may send on a stream before the application reads
-    # them. This is what an application that does not read costs per stream.
+    # them. This is what a stream that the application does not read can cost.
     setting stream_window, Int32, 262_144, value.positive?
 
-    # How many bytes the peer may send on all streams together before the
-    # application reads them.
-    setting connection_window, Int32, 1_048_576, value.positive?
+    # How many bytes of all streams together may be on their way from the peer.
+    #
+    # Bytes that arrived do not count, even if the application has not read them. So
+    # it can leave streams alone for as long as it likes, without holding up the
+    # others. Only if `#memory_limit` is reached do unread bytes count.
+    setting connection_window, Int32, 524_288, value.positive?
 
     # While the application reads as fast as the peer sends, windows grow up to
     # these sizes, so that they do not limit the throughput of long paths.
     setting max_stream_window, Int32, 8_388_608, value.positive?
 
-    # :ditto:
+    # The same for the connection. This is also by how much the windows of its
+    # streams can grow, together.
     setting max_connection_window, Int32, 16_777_216, value.positive?
 
-    # How many bytes of a stream are kept until the peer acknowledges them.
-    # `Stream#write` blocks when there are more. A stream cannot be faster than
-    # this per round trip.
-    setting send_buffer_size, Int32, 1_048_576, value.positive?
+    # How many bytes of a stream are kept until they can be sent. `Stream#write`
+    # blocks when there are more.
+    setting send_buffer_size, Int32, 131_072, value.positive?
+
+    # How many bytes of all streams together may be on their way to the peer. They
+    # are kept until it acknowledges them. A connection cannot be faster than this
+    # per round trip.
+    setting send_window, Int32, 16_777_216, value.positive?
+
+    # How much memory all sessions of the client or server may use for data in
+    # streams, in bytes, except for a small amount that each of them is guaranteed:
+    # `#connection_window` for receiving, and 4096 bytes per stream for sending.
+    #
+    # When there is not enough, each session gets only a share, which makes it
+    # slower: peers have to wait until the application has read what they sent
+    # before, and writers until the peer has what they wrote before. A session never
+    # gets more than it leaves for the others.
+    setting memory_limit, Int64, 536_870_912_i64, !value.negative?
 
     # Whether the peer may send datagrams (RFC 9221).
     property? datagrams : Bool = true
@@ -137,8 +155,9 @@ module QUIC
       settings.handshake_timeout = handshake_timeout
       settings.max_tx_udp_payload_size = max_udp_payload_size
       settings.congestion_control = congestion_control
-      settings.max_window = Math.max(max_connection_window, connection_window)
-      settings.max_stream_window = Math.max(max_stream_window, stream_window)
+      # `Session` adapts the windows itself.
+      settings.max_window = 0
+      settings.max_stream_window = 0
       # The defaults of ngtcp2 stop at the size of Ethernet.
       if max_udp_payload_size > 1452
         settings.pmtud_probes = [1452, max_udp_payload_size // 2, max_udp_payload_size].uniq.select(&.> 1200).sort!

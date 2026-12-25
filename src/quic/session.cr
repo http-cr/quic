@@ -14,8 +14,9 @@ module QUIC
   #
   # Nothing that the peer does before the application looks is missed: streams it
   # opened wait for `#accept_stream`, and datagrams for `#receive_datagram`.
-  # Streams that are not accepted, and data that is not read, make the peer wait;
-  # they do not use more than a limited amount of memory.
+  # Streams that are not accepted, and data that is not read, make the peer wait on
+  # that stream, but not on others; they do not use more than a limited amount of
+  # memory. See `Config#memory_limit`.
   #
   # Every session needs a call of `#close`, unless the peer closes it, except that
   # the block of `Client#connect` and the handlers of a `Server` do so at the end.
@@ -32,8 +33,8 @@ module QUIC
 
     # Guards all instance variables that change, those of the streams, and the
     # connection. Callbacks of ngtcp2 run with it locked. No other lock may be
-    # held when locking it, and only those of `Inbox` and `Wakeup`, which are
-    # never held while waiting for anything, may be locked while holding it.
+    # held when locking it, and only those of `Inbox`, `Wakeup` and `MemoryBudget`,
+    # which are never held while waiting for anything, may be locked while holding it.
     @mutex = Sync::Mutex.new
     @wakeup = Wakeup.new
     @inbox : Inbox
@@ -61,9 +62,9 @@ module QUIC
     def initialize(@server, @config, @endpoint : Endpoint, @path, @verifier = nil,
                    &@create : Ngtcp2::Callbacks -> Ngtcp2::Connection)
       @inbox = Inbox.new(@config.packet_queue)
-      # Smaller amounts are not worth a packet. Peers can still send seven eighths
-      # of the window.
-      @credit_threshold = Math.min(@config.stream_window, @config.connection_window) // 8
+      @account = MemoryAccount.new(@endpoint.budget)
+      @promised = @window = @config.connection_window.to_i64
+      @stream_growth_left = @config.max_connection_window.to_i64
     end
 
     # The local address. The IP address is unspecified if the server is bound to

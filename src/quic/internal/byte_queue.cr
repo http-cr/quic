@@ -11,7 +11,7 @@ module QUIC
     MIN_CHUNK =    512
     MAX_CHUNK = 16_384
 
-    getter bytesize = 0_i64
+    getter bytesize : Int64 = 0_i64
     @chunks = Deque(Bytes).new
     # Free memory that directly follows the last chunk.
     @spare = Bytes.empty
