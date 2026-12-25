@@ -596,6 +596,8 @@ module QUIC
     def acknowledge(offset : UInt64, size : UInt64) : Nil
       add_in_flight(-size.to_i64)
       give_back_memory
+      # Nobody else tells writers that have to make do with what is guaranteed.
+      @writers.wake if unacknowledged <= Session::GUARANTEED_SEND_BUFFER // 2
       return if @write_state.reset?
       @end_alone_acknowledged = true if size == 0
       if @end_sent && offset == @written

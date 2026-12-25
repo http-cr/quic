@@ -6,8 +6,10 @@ module QUIC
   # `Config#memory_limit`.
   #
   # A session may take more only as long as it does not have more afterwards than is
-  # left. So a single one can have half of it, two can have a third each, and so on:
-  # there is always something left for newcomers.
+  # left. So a single one can have half of it, and two that compete for it a third each.
+  # But nothing is taken back: each newcomer can have at most half of what is left, so
+  # many sessions that keep what they have leave next to nothing. Therefore sessions
+  # and streams have a small amount each that is not counted here.
   class MemoryBudget
     getter limit : Int64
 

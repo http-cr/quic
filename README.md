@@ -287,10 +287,13 @@ others nor the connection:
 | `memory_limit` | 512 MB | all of this together, for all connections of a server or client |
 
 `memory_limit` is what counts when many connections, or malicious ones, need a lot. A
-connection can take no more of it than it leaves for others: one alone gets half,
-and with ten that want everything each gets an eleventh. Every connection has
-`connection_window` for receiving and 4 KB per stream for sending in addition, so that
-it always gets on. A server holds at most
+connection can take no more of it than it leaves for others, so one alone gets at most
+half. But memory that is in use is not taken back: a few dozen connections that ask for
+a lot and read nothing can use up nearly all of it. Every connection has
+`connection_window` for receiving and 4 KB per stream for sending in addition. So the
+others still get on then, but slowly: with 4 KB per stream and round trip. Limit the
+connections per client in front of the server, or set `write_timeout` for streams, if
+that matters. A server holds at most
 
     memory_limit + connections × (connection_window + streams × 4 KB)
 
@@ -300,7 +303,8 @@ lower the number of connections or streams, or the window. The garbage collector
 additional memory, usually about as much again.
 
 When the memory is used up, peers have to wait until the application has read what they
-sent before. Then a stream that is not read does hold up others of its connection.
+sent before. Then streams that are not read do hold up others of their connection, once
+they have about three quarters of `connection_window`.
 
 Datagrams and packets have limits of their own: `datagram_receive_queue`,
 `datagram_send_queue` and `packet_queue`, all per connection.

@@ -52,6 +52,28 @@ describe "QUIC flow control" do
     end
   end
 
+  it "keeps sending when others hold all the memory" do
+    with_sessions(server_config: small_windows(memory_limit: 0)) do |client, server|
+      local, remote = stream_pair(server, client)
+      data = random_bytes(100_000)
+      writer = in_fiber { local.write(data); local.close_write }
+      remote.getb_to_end.should eq data
+      receive(writer).should be_nil
+      budget(server).used.should eq 0
+    end
+  end
+
+  it "keeps sending next to streams that nobody reads when there is no memory left" do
+    with_sessions(client_config: small_windows, server_config: small_windows(memory_limit: 0)) do |client, server|
+      fill_streams(server, client, 12, 200_000)
+      local, remote = stream_pair(server, client)
+      data = random_bytes(100_000)
+      writer = in_fiber { local.write(data); local.close_write }
+      remote.getb_to_end.should eq data
+      receive(writer).should be_nil
+    end
+  end
+
   it "gives memory back however streams end" do
     with_sessions(server_config: small_windows) do |client, server|
       remotes = fill_streams(client, server, 8, 40_000)
