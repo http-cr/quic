@@ -337,6 +337,11 @@ while a single connection does not get faster:
 Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
 
+On x86-64 Linux, the garbage collector of Crystal 1.22 can get stuck when a program that
+has had thousands of fibers at once allocates several megabytes in one piece. This has
+nothing to do with QUIC, but servers have many fibers: read and write large bodies in
+parts, for example with `IO.copy`, instead of `gets_to_end`.
+
 Earlier versions of Crystal than 1.22.1 are not supported because their mutexes and
 timeouts have bugs
 ([#17063](https://github.com/crystal-lang/crystal/pull/17063),

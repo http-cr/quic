@@ -7,6 +7,12 @@ private class Unspeakable < Exception
   end
 end
 
+# Writes until this fails. In small pieces: after thousands of fibers, the garbage
+# collector may search forever for one large piece of memory on x86-64 Linux.
+private def fill(stream) : Nil
+  loop { stream.write(Bytes.new(16_384)) }
+end
+
 private alias Outcome = Exception | QUIC::Stream | Bytes | UInt8 | QUIC::CloseReason | Bool | Nil
 
 describe QUIC::Session do
@@ -529,7 +535,7 @@ describe QUIC::Session do
         }.each do |session, local, remote|
           session.@config.@max_streams_bidi.times { session.open_stream? }
           waiting << in_fiber { local.read_byte.as(Outcome) }
-          waiting << in_fiber { remote.write(Bytes.new(10_000_000)).as(Outcome) }
+          waiting << in_fiber { fill(remote).as(Outcome) }
           eventually { session.synchronize { !remote.@writers.empty? } }
           waiting << in_fiber { session.open_stream.as(Outcome) }
           waiting << in_fiber { session.drain(1.hour).as(Outcome) }
