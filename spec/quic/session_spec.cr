@@ -511,10 +511,11 @@ describe QUIC::Session do
       with_server(handler) do |port|
         # Right after the handshake, when there is less room in a packet.
         Fixtures.client.connect("127.0.0.1", port).close(7, reason)
+        server = receive(sessions)
         closing = true
         client = Fixtures.client.connect("127.0.0.1", port)
         client.wait_closed(LIMIT)
-        {receive(sessions), client}.each do |session|
+        {server, client}.each do |session|
           remote = session.close_reason.should_not be_nil
           remote.kind.remote?.should be_true
           remote.code.should eq 7
