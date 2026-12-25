@@ -148,8 +148,9 @@ client = QUIC::Client.new(alpn: {"shout"}, verify_certificate: ->(certificate : 
 })
 ```
 
-TLS contexts are prepared for QUIC, so do not use them for anything else, like
-HTTPS over TCP.
+TLS contexts are changed for QUIC and the application protocols, so give every client
+and every server a context of its own, and do not use it for anything else, like HTTPS
+over TCP.
 
 ### Ending connections
 

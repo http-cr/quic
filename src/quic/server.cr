@@ -39,8 +39,8 @@ module QUIC
     @done = Channel(Nil).new
 
     # *context* has the certificate for clients that do not ask for one of the
-    # names given to `#add_host`. It is prepared for QUIC, so it cannot be used for
-    # anything else, such as HTTPS over TCP.
+    # names given to `#add_host`. It is changed for QUIC and the protocols of this
+    # server, so use it for nothing else, such as HTTPS over TCP or another server.
     def initialize(@context : OpenSSL::SSL::Context::Server, config : Config = Config.new)
       @config = config.dup
     end

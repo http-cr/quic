@@ -22,6 +22,10 @@ module QUIC
     private def callbacks : Ngtcp2::Callbacks
       callbacks = Ngtcp2::Callbacks.new
       callbacks.on_handshake_completed { |connection| handshake_completed(connection) }
+      callbacks.on_handshake_confirmed do |_|
+        @confirmed = true
+        @changes.wake
+      end
       callbacks.on_stream_open { |connection, id| stream_opened(connection, id) }
       callbacks.on_stream_data do |_, id, data, fin, _, early|
         if stream = @streams[id]?

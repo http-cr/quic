@@ -1,13 +1,9 @@
+/bin/
 /docs/
 /lib/
-/bin/
-/.bin/
 /.shards/
-/.claude/
-/examples/certs/
 *.dwarf
 .DS_Store
 
-# Libraries don't need dependency lock
-# Dependencies will be locked in applications that use them
+# Applications lock their dependencies; libraries do not.
 /shard.lock

@@ -49,7 +49,8 @@ module QUIC
     @verifier : (Certificate -> Bool)?
 
     # *alpn* are the application protocols to offer, best first. The *tls* context
-    # is prepared for QUIC, so it cannot be used for anything else.
+    # is changed for QUIC and these protocols, so use it for nothing else, not even
+    # for another client.
     def initialize(*, alpn : Enumerable(String), tls : OpenSSL::SSL::Context::Client = OpenSSL::SSL::Context::Client.new,
                    config : Config = Config.new, verify_certificate : (Certificate -> Bool)? = nil)
       @config = config.dup

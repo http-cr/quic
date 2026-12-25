@@ -374,6 +374,20 @@ describe QUIC::Session do
       end
     end
 
+    it "waits until the server allows it" do
+      with_server(ECHO) do |port|
+        Fixtures.client.connect("127.0.0.1", port) do |session|
+          # Immediately after the handshake.
+          session.migrate
+          session.open_stream do |stream|
+            stream << "x"
+            stream.close_write
+            stream.gets_to_end.should eq "x"
+          end
+        end
+      end
+    end
+
     it "moves the connection to a given address" do
       with_sessions do |client, server|
         stream_pair(client, server)
