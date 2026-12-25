@@ -77,8 +77,9 @@ module QUIC
     # How many datagrams wait to be sent, before `Session#send_datagram` blocks.
     setting datagram_send_queue, Int32, 64, value.positive?
 
-    # The largest UDP payload to send. The default fits Ethernet with IPv6. A
-    # connection starts with 1200 bytes and probes for more.
+    # The largest UDP payload to send, and to receive if it is more than 1500. The
+    # default fits Ethernet with IPv6. A connection starts with 1200 bytes and
+    # probes for more.
     setting max_udp_payload_size, Int32, 1452, 1200 <= value <= 65_527
 
     setting congestion_control, CongestionControl, CongestionControl::Cubic
@@ -146,6 +147,13 @@ module QUIC
     end
 
     # :nodoc:
+    #
+    # The largest UDP payload to receive.
+    def receive_size : Int32
+      Math.max(max_udp_payload_size, 1500)
+    end
+
+    # :nodoc:
     def transport_params : Ngtcp2::TransportParams
       params = Ngtcp2::TransportParams.new
       params.initial_max_data = connection_window
@@ -155,6 +163,7 @@ module QUIC
       params.initial_max_streams_bidi = max_streams_bidi
       params.initial_max_streams_uni = max_streams_uni
       params.max_idle_timeout = idle_timeout
+      params.max_udp_payload_size = receive_size
       params.active_connection_id_limit = 8
       params.max_datagram_frame_size = datagrams? ? 65_535 : 0
       params

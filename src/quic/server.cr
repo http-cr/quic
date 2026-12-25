@@ -138,7 +138,7 @@ module QUIC
 
     private def start(link, endpoint) : Nil
       endpoint.add(link)
-      spawn(name: "QUIC::Server #{link.local_address}") { link.read(endpoint) }
+      spawn(name: "QUIC::Server #{link.local_address}") { link.read(endpoint, config.receive_size) }
     end
 
     private def create_endpoint : ServerEndpoint

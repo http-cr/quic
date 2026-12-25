@@ -42,6 +42,7 @@ describe QUIC::Config do
       params.initial_max_streams_uni.should eq 1004
       params.max_idle_timeout.should eq 1005.seconds
       params.max_datagram_frame_size.should eq 0
+      params.max_udp_payload_size.should eq 1500
     end
   end
 

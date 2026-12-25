@@ -35,9 +35,10 @@ module QUIC
       end
     end
 
-    # Reads until the socket is closed, and passes everything to *receiver*.
-    def read(receiver : Receiver) : Nil
-      buffer = Bytes.new(65_536)
+    # Reads until the socket is closed, and passes everything to *receiver*. Packets
+    # of more than *max_size* bytes are cut off, and so will be dropped.
+    def read(receiver : Receiver, max_size : Int32) : Nil
+      buffer = Bytes.new(max_size)
       count = 0
       until @socket.closed?
         begin

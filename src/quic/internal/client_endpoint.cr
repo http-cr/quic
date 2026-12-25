@@ -13,7 +13,7 @@ module QUIC
     @links : Array(Link)
     @finished = false
 
-    def initialize(@client : Client, @batches, link : Link, @key : String, @buffer_size : Int32)
+    def initialize(@client : Client, @batches, link : Link, @key : String, @config : Config)
       @links = [link]
     end
 
@@ -23,12 +23,12 @@ module QUIC
     end
 
     private def read(link) : Nil
-      spawn(name: "QUIC::Client #{link.local_address}") { link.read(self) }
+      spawn(name: "QUIC::Client #{link.local_address}") { link.read(self, @config.receive_size) }
     end
 
     # Opens another socket for *session*.
     def open_link(remote : Socket::IPAddress, local : Socket::IPAddress?) : Link
-      link = Link.connect(remote, @buffer_size, local)
+      link = Link.connect(remote, @config.socket_buffer_size, local)
       @mutex.synchronize do
         @finished ? link.close : (@links += [link])
       end
