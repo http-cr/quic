@@ -24,7 +24,7 @@ dependencies:
     version: ~> 1.0
 ```
 
-Requires Crystal 1.19 or later, Linux or macOS. `shards install` uses the system's
+Requires Crystal 1.22.1 or later, Linux or macOS. `shards install` uses the system's
 OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
 needs a C compiler, CMake and Perl. See the
 [ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
@@ -119,6 +119,29 @@ rescue IO::TimeoutError
 end
 ```
 
+Writing waits as long as the connection lasts if the peer does not take the data,
+unless there is a `#write_timeout`. `Session#send_datagram` has a timeout, too.
+
+A handler that works on an answer for a while can learn meanwhile that the peer has
+given up. `#wait_closed` returns when the stream is over in both directions, and raises
+when either side of it is reset:
+
+```crystal
+def answer(stream : QUIC::Stream, work : Channel(String), cancel : Channel(Nil)) : Nil
+  spawn do
+    stream.wait_closed
+  rescue IO::Error
+    cancel.close
+  end
+  select
+  when result = work.receive
+    stream << result
+  when cancel.receive?
+    # Nobody wants it any more.
+  end
+end
+```
+
 ### Datagrams
 
 They arrive or not, in any order, and are not sent again.
@@ -148,9 +171,26 @@ client = QUIC::Client.new(alpn: {"shout"}, verify_certificate: ->(certificate : 
 })
 ```
 
-TLS contexts are changed for QUIC and the application protocols, so give every client
-and every server a context of its own, and do not use it for anything else, like HTTPS
-over TCP.
+A TLS context can be shared by several clients or servers, and used for HTTPS over TCP
+as well. Do not change it while it is in use.
+
+### Several hosts
+
+A server can have a context for each of its names. With the verify mode of the context
+it decides which hosts demand certificates of clients, and from which authorities:
+
+```crystal
+def add_internal_host(server : QUIC::Server) : Nil
+  context = OpenSSL::SSL::Context::Server.new
+  context.certificate_chain = "other.crt"
+  context.private_key = "other.key"
+  context.ca_certificates = "ca.crt"
+  context.verify_mode = OpenSSL::SSL::VerifyMode::PEER | OpenSSL::SSL::VerifyMode::FAIL_IF_NO_PEER_CERT
+  server.add_host("internal.example", context)
+end
+```
+
+`Session#server_name` tells handlers which one the client asked for.
 
 ### Ending connections
 
@@ -234,8 +274,8 @@ while a single connection does not get faster:
 Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
 
-**Use several threads only with Crystal 1.22.1 or later.** The mutexes and timeouts
-of earlier versions have bugs
+Earlier versions of Crystal than 1.22.1 are not supported because their mutexes and
+timeouts have bugs
 ([#17063](https://github.com/crystal-lang/crystal/pull/17063),
 [#17640](https://github.com/crystal-lang/crystal/pull/17640)) that corrupt memory
 under load.

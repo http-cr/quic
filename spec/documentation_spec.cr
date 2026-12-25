@@ -71,8 +71,8 @@ describe "documentation" do
         example = example.gsub("4433", "PORT")
         code = example.gsub(/^([^\n]+?) +# => ([^\n]*)$/m) { "(#{$1}).inspect.should eq((#{$2}).inspect)" } if claims
         # Definitions cannot be nested, and are only compiled if called.
-        if definition = example.match(/\Adef (\w+)\((.*?)\)/)
-          arguments = definition[2].scan(/: ([\w:]+)/).map { |type| "any(#{type[1]})" }
+        if definition = example.match(/\Adef (\w+)\((.*)\) :/)
+          arguments = definition[2].scan(/ : ([\w:]+(?:\(\w+\))?)/).map { |type| "any(#{type[1]})" }
           next io.puts "#{example}\n#{definition[1]}(#{arguments.join(", ")}) if ARGV.size > 100"
         end
         io.puts "def example#{index}\n#{code || example}\nend"
