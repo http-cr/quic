@@ -92,8 +92,7 @@ class Soak
         # Leaves with work left to do.
         session.open_stream.write(PAYLOAD)
       when 6
-        session.send_datagram(PAYLOAD[0, 100])
-        raise "Damaged datagram" unless session.receive_datagram(60.seconds) == PAYLOAD[0, 100]
+        raise "Damaged datagram" unless echo_datagram(session) == PAYLOAD[0, 100]
       when 7
         # Closed by several fibers, while others are at work.
         3.times { spawn { session.open_stream(&.write(PAYLOAD)) rescue nil } }
@@ -103,6 +102,19 @@ class Soak
     ensure
       session.close
     end
+  end
+
+  # Sends a datagram until it comes back. If the system has small buffers for sockets,
+  # like Linux, some are lost.
+  private def echo_datagram(session) : Bytes
+    60.times do
+      session.send_datagram(PAYLOAD[0, 100])
+      begin
+        return session.receive_datagram(1.second) || raise "The connection is over: #{session.close_reason}"
+      rescue IO::TimeoutError
+      end
+    end
+    raise "No datagram arrives"
   end
 
   private def parallel(session) : Nil
