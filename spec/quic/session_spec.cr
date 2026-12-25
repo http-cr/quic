@@ -1,5 +1,12 @@
 require "../spec_helper"
 
+# Raises when somebody wants to know what it is.
+private class Unspeakable < Exception
+  def message : String?
+    raise ArgumentError.new("The log failed")
+  end
+end
+
 private alias Outcome = Exception | QUIC::Stream | Bytes | UInt8 | QUIC::CloseReason | Bool | Nil
 
 describe QUIC::Session do
@@ -89,6 +96,22 @@ describe QUIC::Session do
           # Only once: peers can cause the other one.
           logs.next(:error, /Unhandled exception/)
           logs.empty
+        end
+      end
+    end
+
+    it "resets the stream even if the error cannot be logged" do
+      with_sessions do |client, server|
+        # The fiber says on standard error what has happened to it.
+        spawn { server.handle_streams(error_code: 7) { |_| raise Unspeakable.new } }
+        Log.builder.bind("quic", :error, Log::IOBackend.new(IO::Memory.new, dispatcher: :sync))
+        begin
+          stream = client.open_stream
+          stream.read_timeout = LIMIT
+          stream << "x"
+          expect_raises(QUIC::StreamReset) { stream.gets_to_end }.code.should eq 7
+        ensure
+          Log.setup(:none)
         end
       end
     end
