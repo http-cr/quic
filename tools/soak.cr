@@ -67,9 +67,20 @@ class Soak
     end
   end
 
+  # Connects, again if necessary: on Linux the buffers of sockets are so small that many
+  # packets are lost, and sometimes all of a handshake.
+  private def persist(&)
+    attempts = 0
+    loop do
+      return yield
+    rescue error : QUIC::ConnectionError
+      raise error unless error.reason.kind.handshake_timeout? && (attempts += 1) < 5
+    end
+  end
+
   # One connection, whose use depends on *kind*.
   private def use(kind : Int32) : Nil
-    session = @client.connect("127.0.0.1", @port, resume: kind.odd?)
+    session = persist { @client.connect("127.0.0.1", @port, resume: kind.odd?) }
     begin
       exchange(session, 1000)
       case kind

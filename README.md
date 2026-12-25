@@ -292,6 +292,14 @@ sent before. Then a stream that is not read does hold up others of its connectio
 Datagrams and packets have limits of their own: `datagram_receive_queue`,
 `datagram_send_queue` and `packet_queue`, all per connection.
 
+All connections of a server share the buffer of its socket. Linux allows only 208 KB by
+default, whatever `socket_buffer_size` says, so a busy server loses many packets. Allow
+more:
+
+```sh
+sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
+```
+
 ## Concurrency
 
 To save fibers, a single one can wait for new streams, datagrams, and data of some

@@ -102,7 +102,8 @@ module QUIC
 
     setting congestion_control, CongestionControl, CongestionControl::Cubic
 
-    # The size of the kernel's buffers of each socket. The kernel may allow less.
+    # The size of the kernel's buffers of each socket. The kernel may allow less:
+    # on Linux, raise `net.core.rmem_max` and `net.core.wmem_max`.
     setting socket_buffer_size, Int32, 4_194_304, value.positive?
 
     # How many received packets wait for a session that is busy, before more are
