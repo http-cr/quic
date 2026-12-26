@@ -1,3 +1,5 @@
+require "./socket_ext"
+
 module QUIC
   # :nodoc:
   #
@@ -20,10 +22,15 @@ module QUIC
     # received already.
     private MAX_VAIN_WAITS = 3
 
+    # Maximum packets per `sendmmsg` / `recvmmsg` syscall on Linux.
+    BATCH_LIMIT        =   64
+    BATCH_CONTROL_SIZE = 4096 # BATCH_LIMIT * SocketExt::CONTROL_SIZE
+
     @connected = false
+    getter? pktinfo = false
 
     # Adopts a file descriptor of a socket that is set up.
-    protected def initialize(fd : Int32, family : Socket::Family, @connected)
+    protected def initialize(fd : Int32, family : Socket::Family, @connected, @pktinfo = false)
       initialize(handle: fd, family: family, type: Socket::Type::DGRAM, protocol: Socket::Protocol::UDP)
     end
 
@@ -32,6 +39,26 @@ module QUIC
       setsockopt(IPV6_V6ONLY, 1, LibC::IPPROTO_IPV6) if family.inet6?
       forbid_fragmentation(family)
       grow_buffers(buffer_size)
+    end
+
+    def bind(address : Socket::IPAddress) : Nil
+      super(address)
+      enable_pktinfo if wildcard?(address)
+    end
+
+    private def wildcard?(address : Socket::IPAddress) : Bool
+      address.address == "0.0.0.0" || address.address == "::"
+    end
+
+    private def enable_pktinfo : Nil
+      {% if flag?(:darwin) || flag?(:linux) %}
+        if @family.inet6?
+          setsockopt(SocketExt::IPV6_RECVPKTINFO, 1, LibC::IPPROTO_IPV6)
+        else
+          setsockopt(SocketExt::IP_RECVPKTINFO, 1, LibC::IPPROTO_IP)
+        end
+        @pktinfo = true
+      {% end %}
     end
 
     # Path MTU discovery is about packets that are not fragmented.
@@ -69,16 +96,18 @@ module QUIC
     def duplicate : UDPSocket
       copy = @fd_lock.reference { LibC.fcntl(fd, F_DUPFD_CLOEXEC, 0) }
       raise Socket::Error.from_errno("Cannot duplicate the socket") if copy == -1
-      UDPSocket.new(copy, @family, @connected)
+      UDPSocket.new(copy, @family, @connected, @pktinfo)
     end
 
-    # Waits for a packet, and returns its size and origin. Raises `IO::Error` if the
-    # socket is closed, and for errors that earlier packets have caused.
+    # Waits for a packet, and returns its size, origin, and (for wildcard sockets)
+    # the destination local address. Raises `IO::Error` if the socket is closed,
+    # and for errors that earlier packets have caused.
     #
     # Returns nil if waiting is not possible any more: the event loop of Linux takes
     # a socket that had any error for readable forever. With `#receive` this would be
     # an endless loop that keeps the thread from doing anything else.
-    def receive?(slice : Bytes) : {Int32, Socket::IPAddress}?
+    def receive?(slice : Bytes, local_port : Int32 = 0) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
+      return receive_pktinfo?(slice, local_port) if @pktinfo
       storage = uninitialized LibC::SockaddrStorage
       sockaddr = pointerof(storage).as(LibC::Sockaddr*)
       waits = 0
@@ -86,7 +115,7 @@ module QUIC
         loop do
           addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
           size = LibC.recvfrom(fd, slice, slice.size, 0, sockaddr, pointerof(addrlen))
-          return {size.to_i32, Socket::IPAddress.from(sockaddr, addrlen)} if size >= 0
+          return {size.to_i32, Socket::IPAddress.from(sockaddr, addrlen), nil} if size >= 0
           case Errno.value
           when .eagain?
             return if waits == MAX_VAIN_WAITS
@@ -100,6 +129,102 @@ module QUIC
         end
       end
     end
+
+    private def receive_pktinfo?(slice : Bytes, local_port : Int32) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
+      {% if flag?(:darwin) || flag?(:linux) %}
+        storage = uninitialized LibC::SockaddrStorage
+        iov = LibSocketExt::Iovec.new
+        iov.iov_base = slice.to_unsafe.as(Void*)
+        iov.iov_len = LibC::SizeT.new(slice.size)
+        control = uninitialized UInt8[SocketExt::CONTROL_SIZE]
+        msg = LibSocketExt::Msghdr.new
+        msg.msg_name = pointerof(storage).as(Void*)
+        msg.msg_iov = pointerof(iov)
+        msg.msg_iovlen = typeof(msg.msg_iovlen).new(1)
+        msg.msg_control = control.to_unsafe.as(Void*)
+        waits = 0
+        @fd_lock.read do
+          loop do
+            msg.msg_namelen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
+            msg.msg_controllen = typeof(msg.msg_controllen).new(SocketExt::CONTROL_SIZE)
+            msg.msg_flags = 0
+            size = LibSocketExt.recvmsg(fd, pointerof(msg), 0)
+            if size >= 0
+              remote = Socket::IPAddress.from(pointerof(storage).as(LibC::Sockaddr*), msg.msg_namelen)
+              local = SocketExt.parse_pktinfo(control.to_unsafe, msg.msg_controllen.to_i32, local_port)
+              return {size.to_i32, remote, local}
+            end
+            case Errno.value
+            when .eagain?
+              return if waits == MAX_VAIN_WAITS
+              waits += 1
+              Crystal::EventLoop.current.wait_readable(self)
+              raise IO::Error.new("Closed stream") if closed?
+            when .eintr?
+            else
+              raise IO::Error.from_errno("recvmsg", target: self)
+            end
+          end
+        end
+      {% else %}
+        nil
+      {% end %}
+    end
+
+    {% if flag?(:linux) %}
+      # Receives up to `buffers.size` packets in a single `recvmmsg` syscall on Linux,
+      # yielding each `(data, remote, local)`. Returns false if the reader fd needs
+      # renewal (see `#receive?`).
+      def receive_batch(buffers : Array(Bytes), local_port : Int32, & : Bytes, Socket::IPAddress, Socket::IPAddress? ->) : Bool
+        count = Math.min(buffers.size, BATCH_LIMIT)
+        msgs = uninitialized LibSocketExt::Mmsghdr[BATCH_LIMIT]
+        iovs = uninitialized LibSocketExt::Iovec[BATCH_LIMIT]
+        addrs = uninitialized LibC::SockaddrStorage[BATCH_LIMIT]
+        cmsgs = uninitialized UInt8[BATCH_CONTROL_SIZE]
+
+        waits = 0
+        received = @fd_lock.read do
+          loop do
+            count.times do |idx|
+              iovs[idx] = LibSocketExt::Iovec.new
+              iovs[idx].iov_base = buffers[idx].to_unsafe.as(Void*)
+              iovs[idx].iov_len = LibC::SizeT.new(buffers[idx].size)
+              hdr = LibC::Msghdr.new
+              hdr.msg_name = (addrs.to_unsafe + idx).as(Void*)
+              hdr.msg_namelen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
+              hdr.msg_iov = iovs.to_unsafe + idx
+              hdr.msg_iovlen = typeof(hdr.msg_iovlen).new(1)
+              if @pktinfo
+                hdr.msg_control = (cmsgs.to_unsafe + idx * SocketExt::CONTROL_SIZE).as(Void*)
+                hdr.msg_controllen = typeof(hdr.msg_controllen).new(SocketExt::CONTROL_SIZE)
+              end
+              msgs[idx] = LibSocketExt::Mmsghdr.new(msg_hdr: hdr, msg_len: 0_u32)
+            end
+            n = LibSocketExt.recvmmsg(fd, msgs.to_unsafe, count.to_u32, SocketExt::MSG_DONTWAIT, nil)
+            break n if n >= 0
+            case Errno.value
+            when .eagain?
+              return false if waits == MAX_VAIN_WAITS
+              waits += 1
+              Crystal::EventLoop.current.wait_readable(self)
+              raise IO::Error.new("Closed stream") if closed?
+            when .eintr?
+            else
+              raise IO::Error.from_errno("recvmmsg", target: self)
+            end
+          end
+        end
+
+        received.times do |idx|
+          hdr = msgs[idx].msg_hdr
+          size = msgs[idx].msg_len.to_i32
+          remote = Socket::IPAddress.from((addrs.to_unsafe + idx).as(LibC::Sockaddr*), hdr.msg_namelen)
+          local = @pktinfo ? SocketExt.parse_pktinfo(cmsgs.to_unsafe + idx * SocketExt::CONTROL_SIZE, hdr.msg_controllen.to_i32, local_port) : nil
+          yield buffers[idx][0, size], remote, local
+        end
+        true
+      end
+    {% end %}
 
     # Sends one datagram. Returns the error, if any.
     def transmit(data : Bytes, path : Ngtcp2::Path) : Errno
@@ -121,7 +246,102 @@ module QUIC
       Errno::EBADF
     end
 
+    # Sends a batch of datagrams. Uses `sendmmsg` on Linux to amortize syscalls.
+    def transmit_batch(packets : Array({Bytes, Ngtcp2::Path})) : Errno
+      return Errno::NONE if packets.empty?
+      return transmit(packets[0][0], packets[0][1]) if packets.size == 1
+      {% if flag?(:linux) %}
+        transmit_mmsg(packets)
+      {% else %}
+        packets.each do |data, path|
+          error = transmit(data, path)
+          return error unless error.none?
+        end
+        Errno::NONE
+      {% end %}
+    end
+
+    {% if flag?(:linux) %}
+      private def transmit_mmsg(packets : Array({Bytes, Ngtcp2::Path})) : Errno
+        index = 0
+        while index < packets.size
+          chunk = Math.min(packets.size - index, BATCH_LIMIT)
+          error = send_mmsg_chunk(packets, index, chunk)
+          return error unless error.none?
+          index += chunk
+        end
+        Errno::NONE
+      rescue IO::Error
+        Errno::EBADF
+      end
+
+      private def send_mmsg_chunk(packets : Array({Bytes, Ngtcp2::Path}), start : Int32, count : Int32) : Errno
+        msgs = uninitialized LibSocketExt::Mmsghdr[BATCH_LIMIT]
+        iovs = uninitialized LibSocketExt::Iovec[BATCH_LIMIT]
+        cmsgs = uninitialized UInt8[BATCH_CONTROL_SIZE]
+
+        count.times do |idx|
+          data, path = packets[start + idx]
+          iovs[idx] = LibSocketExt::Iovec.new
+          iovs[idx].iov_base = data.to_unsafe.as(Void*)
+          iovs[idx].iov_len = LibC::SizeT.new(data.size)
+          hdr = LibC::Msghdr.new
+          hdr.msg_iov = iovs.to_unsafe + idx
+          hdr.msg_iovlen = typeof(hdr.msg_iovlen).new(1)
+          unless @connected
+            remote = path.to_unsafe.value.remote
+            hdr.msg_name = remote.addr.as(Void*)
+            hdr.msg_namelen = remote.addrlen
+          end
+          if @pktinfo
+            ctrl = cmsgs.to_unsafe + idx * SocketExt::CONTROL_SIZE
+            clen = SocketExt.write_pktinfo(ctrl, path.to_unsafe.value.local)
+            if clen > 0
+              hdr.msg_control = ctrl.as(Void*)
+              hdr.msg_controllen = typeof(hdr.msg_controllen).new(clen)
+            end
+          end
+          msgs[idx] = LibSocketExt::Mmsghdr.new(msg_hdr: hdr, msg_len: 0_u32)
+        end
+
+        sent = 0
+        while sent < count
+          n, err = @fd_lock.reference { try_sendmmsg(msgs.to_unsafe + sent, count - sent) }
+          if n > 0
+            sent += n
+            next
+          end
+          return err unless err.eagain?
+          waits = 0
+          @fd_lock.write do
+            loop do
+              n, err = try_sendmmsg(msgs.to_unsafe + sent, count - sent)
+              if n > 0
+                sent += n
+                break
+              end
+              return err unless err.eagain?
+              Crystal::EventLoop.current.wait_writable(self)
+              return Errno::EBADF if closed?
+              Fiber.yield if (waits += 1) > MAX_VAIN_WAITS
+            end
+          end
+        end
+        Errno::NONE
+      end
+
+      private def try_sendmmsg(msgs : LibSocketExt::Mmsghdr*, count : Int32) : {Int32, Errno}
+        loop do
+          n = LibSocketExt.sendmmsg(fd, msgs, count.to_u32, 0)
+          return {n, Errno::NONE} if n >= 0
+          error = Errno.value
+          return {0, error} unless error.eintr?
+        end
+      end
+    {% end %}
+
     private def try_send(data : Bytes, path : Ngtcp2::Path) : Errno
+      return try_send_pktinfo(data, path) if @pktinfo
       loop do
         sent =
           if @connected
@@ -134,6 +354,36 @@ module QUIC
         error = Errno.value
         return error unless error.eintr?
       end
+    end
+
+    private def try_send_pktinfo(data : Bytes, path : Ngtcp2::Path) : Errno
+      {% if flag?(:darwin) || flag?(:linux) %}
+        iov = LibSocketExt::Iovec.new
+        iov.iov_base = data.to_unsafe.as(Void*)
+        iov.iov_len = LibC::SizeT.new(data.size)
+        control = uninitialized UInt8[SocketExt::CONTROL_SIZE]
+        msg = LibSocketExt::Msghdr.new
+        msg.msg_iov = pointerof(iov)
+        msg.msg_iovlen = typeof(msg.msg_iovlen).new(1)
+        unless @connected
+          remote = path.to_unsafe.value.remote
+          msg.msg_name = remote.addr.as(Void*)
+          msg.msg_namelen = remote.addrlen
+        end
+        clen = SocketExt.write_pktinfo(control.to_unsafe, path.to_unsafe.value.local)
+        if clen > 0
+          msg.msg_control = control.to_unsafe.as(Void*)
+          msg.msg_controllen = typeof(msg.msg_controllen).new(clen)
+        end
+        loop do
+          sent = LibSocketExt.sendmsg(fd, pointerof(msg), 0)
+          return Errno::NONE if sent >= 0
+          error = Errno.value
+          return error unless error.eintr?
+        end
+      {% else %}
+        Errno::ENOSYS
+      {% end %}
     end
   end
 end

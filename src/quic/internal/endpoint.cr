@@ -13,6 +13,11 @@ module QUIC
     # Sends a packet along *path*.
     abstract def transmit(data : Bytes, path : Ngtcp2::Path) : Nil
 
+    # Sends all packets of *batch*.
+    def transmit(batch : PacketBatch) : Nil
+      batch.each { |packet, path| transmit(packet, path) }
+    end
+
     # The peer may use new connection IDs from now on, or no longer uses some.
     abstract def update_routes(session : Session, added : Array(Ngtcp2::ConnectionID), removed : Array(Ngtcp2::ConnectionID)) : Nil
 

@@ -74,16 +74,16 @@ module QUIC
 
     # `Receiver`
 
-    def receive(link : Link, data : Bytes, remote : Socket::IPAddress) : Nil
+    def receive(link : Link, data : Bytes, remote : Socket::IPAddress, local : Socket::IPAddress) : Nil
       return unless ids = Ngtcp2::Packet.decode_version_cid(data, CID_SIZE)
       if session = find(ids.dcid)
-        session.deliver(data.dup, link, remote)
+        session.deliver(data.dup, link, remote, local)
       elsif !ids.long_header?
-        reset(link, data, ids, remote)
+        reset(link, data, ids, remote, local)
       elsif ids.negotiation_required?
-        reply(link, remote) { |buffer| Ngtcp2::Packet.write_version_negotiation(buffer, ids) }
+        reply(link, remote, local) { |buffer| Ngtcp2::Packet.write_version_negotiation(buffer, ids) }
       elsif header = Ngtcp2::Packet.accept(data)
-        accept(link, data, header, remote)
+        accept(link, data, header, remote, local)
       end
     rescue ex
       # The next packet may be all right.
@@ -100,56 +100,56 @@ module QUIC
 
     # Tells the peer that its connection is gone. Not for every packet, because
     # anybody can make them up.
-    private def reset(link, data, ids, remote) : Nil
+    private def reset(link, data, ids, remote, local) : Nil
       return unless reset_allowed?
       token = @config.secret.stateless_reset_token(Ngtcp2::ConnectionID.new(ids.dcid))
-      reply(link, remote) { |buffer| Ngtcp2::Packet.write_stateless_reset(buffer, token, data.size) }
+      reply(link, remote, local) { |buffer| Ngtcp2::Packet.write_stateless_reset(buffer, token, data.size) }
     end
 
     private def reset_allowed? : Bool
       @mutex.synchronize { @reset_bucket.take? }
     end
 
-    private def reply(link, remote, & : Bytes -> Int32) : Nil
+    private def reply(link, remote, local, & : Bytes -> Int32) : Nil
       buffer = uninitialized UInt8[1200]
       size = yield buffer.to_slice
-      link.transmit(buffer.to_slice[0, size], Ngtcp2::Path.new(link.local_address, remote)) if size > 0
+      link.transmit(buffer.to_slice[0, size], Ngtcp2::Path.new(local, remote)) if size > 0
     end
 
-    private def accept(link, data, header, remote) : Nil
+    private def accept(link, data, header, remote, local) : Nil
       original = nil
       validated = false
       case TokenSecret.type_of(header.token)
       when .retry?
         original = @config.secret.verify_retry_token(header.token, header.version, remote, header.dcid)
-        return refuse(link, header, remote, :invalid_token) unless original
+        return refuse(link, header, remote, local, :invalid_token) unless original
       when .new_token?
         validated = !@config.secret.verify_address_token(header.token, remote, timeout: TOKEN_LIFETIME).nil?
       end
       if original.nil? && !validated && validation_required?
-        return retry(link, header, remote)
+        return retry(link, header, remote, local)
       end
 
-      path = Ngtcp2::Path.new(link.local_address, remote)
+      path = Ngtcp2::Path.new(local, remote)
       id = Ngtcp2::ConnectionID.random(CID_SIZE)
       session = Session.new(true, @config, self, path) do |callbacks|
         Ngtcp2::Connection.server(tls: @tls, header: header, path: path, callbacks: callbacks, settings: @settings,
           transport_params: @transport_params, scid: id, retry_original_dcid: original, address_validated: validated,
           reset_secret: @config.secret)
       end
-      return refuse(link, header, remote, :connection_refused) unless admit(session)
+      return refuse(link, header, remote, local, :connection_refused) unless admit(session)
       if other = @router.add?(session, [header.dcid, id])
         # The same packet came to another socket at the same time.
         session_closed(session)
         session_finished(session)
-        return other.deliver(data.dup, link, remote)
+        return other.deliver(data.dup, link, remote, local)
       end
       unless @mutex.synchronize { @accepting }
         session_closed(session)
         session_finished(session)
-        return refuse(link, header, remote, :connection_refused)
+        return refuse(link, header, remote, local, :connection_refused)
       end
-      session.deliver(data.dup, link, remote)
+      session.deliver(data.dup, link, remote, local)
       session.start
     end
 
@@ -170,22 +170,36 @@ module QUIC
       end
     end
 
-    private def refuse(link, header, remote, error : Ngtcp2::TransportErrorCode) : Nil
-      reply(link, remote) { |buffer| Ngtcp2::Packet.write_connection_close(buffer, header, error) }
+    private def refuse(link, header, remote, local, error : Ngtcp2::TransportErrorCode) : Nil
+      reply(link, remote, local) { |buffer| Ngtcp2::Packet.write_connection_close(buffer, header, error) }
     end
 
-    private def retry(link, header, remote) : Nil
+    private def retry(link, header, remote, local) : Nil
       id = Ngtcp2::ConnectionID.random(CID_SIZE)
       token = @config.secret.retry_token(header.version, remote, id, header.dcid)
-      reply(link, remote) { |buffer| Ngtcp2::Packet.write_retry(buffer, header, id, token) }
+      reply(link, remote, local) { |buffer| Ngtcp2::Packet.write_retry(buffer, header, id, token) }
     end
 
     # `Endpoint`
 
     def transmit(data : Bytes, path : Ngtcp2::Path) : Nil
+      find_link(path.local).try(&.transmit(data, path))
+    end
+
+    def transmit(batch : PacketBatch) : Nil
+      packets = batch.packets
+      return if packets.empty?
+      first_local = packets[0][1].local
+      if packets.all? { |_, path| path.local == first_local }
+        find_link(first_local).try(&.transmit_batch(packets))
+      else
+        batch.each { |packet, path| transmit(packet, path) }
+      end
+    end
+
+    private def find_link(local : Socket::IPAddress) : Link?
       links = @links
-      link = links.size == 1 ? links[0] : links.find { |candidate| candidate.local_address == path.local }
-      link.try(&.transmit(data, path))
+      links.size == 1 ? links[0] : links.find(&.matches?(local))
     end
 
     def update_routes(session : Session, added : Array(Ngtcp2::ConnectionID), removed : Array(Ngtcp2::ConnectionID)) : Nil

@@ -35,8 +35,8 @@ module QUIC
     # :nodoc:
     #
     # Takes a received packet. Called on the fiber that reads the socket.
-    def deliver(data : Bytes, link : Link, remote : Socket::IPAddress) : Nil
-      @dropped_packets.add(1) unless @inbox.push(Inbox::Packet.new(data, link, remote))
+    def deliver(data : Bytes, link : Link, remote : Socket::IPAddress, local : Socket::IPAddress = link.local_address) : Nil
+      @dropped_packets.add(1) unless @inbox.push(Inbox::Packet.new(data, link, remote, local))
       wake
     end
 
@@ -79,7 +79,7 @@ module QUIC
         end
         # Before the packets, because they may contain new connection IDs.
         report_events
-        batch.each { |packet, path| @endpoint.transmit(packet, path) }
+        @endpoint.transmit(batch)
       end
 
       return if synchronize { @terminated }
@@ -156,8 +156,9 @@ module QUIC
       begin
         @packets.each do |packet|
           path = @path
-          unless path.remote == packet.remote && path.local == packet.link.local_address
-            path = Ngtcp2::Path.new(packet.link.local_address, packet.remote)
+          local = packet.local_address
+          unless path.remote == packet.remote && path.local == local
+            path = Ngtcp2::Path.new(local, packet.remote)
             @path_changed = true
           end
           connection.read_packet(path, packet.data)
@@ -303,22 +304,25 @@ module QUIC
 
     # Returns nil if there is no stream with something to send.
     private def write_stream(connection, buffer, now) : Ngtcp2::WriteResult?
-      return unless stream = @scheduler.next?(data: data_allowed?(connection))
-      data, fin = stream.next_data
-      result = connection.write_stream(buffer, stream.id, data, now, fin: fin, more: true)
-      case result.status
-      when .stream_data_blocked?
-        stream.blocked = true
-      when .stream_shut_write?, .stream_not_found?
-        # The callback that tells why has not come yet, or never will.
-        unschedule(stream)
-      else
-        if size = result.stream_bytes
-          stream.sent(size, result.fin?, connection.lost_stream_packets(stream.id))
-          @scheduler.sent(stream)
+      loop do
+        return unless stream = @scheduler.next?(data: data_allowed?(connection))
+        next unless data_fin = stream.next_send_data
+        data, fin = data_fin
+        result = connection.write_stream(buffer, stream.id, data, now, fin: fin, more: true)
+        case result.status
+        when .stream_data_blocked?
+          stream.blocked = true
+        when .stream_shut_write?, .stream_not_found?
+          # The callback that tells why has not come yet, or never will.
+          unschedule(stream)
+        else
+          if size = result.stream_bytes
+            stream.sent(size, result.fin?, connection.lost_stream_packets(stream.id))
+            @scheduler.sent(stream)
+          end
         end
+        return result
       end
-      result
     end
 
     private def time_left(connection) : Time::Span?

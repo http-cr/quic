@@ -4,7 +4,11 @@ module QUIC
   # Received packets on their way from the fiber that reads a socket to the one
   # that drives the session.
   class Inbox
-    record Packet, data : Bytes, link : Link, remote : Socket::IPAddress
+    record Packet, data : Bytes, link : Link, remote : Socket::IPAddress, local : Socket::IPAddress? = nil do
+      def local_address : Socket::IPAddress
+        @local || @link.local_address
+      end
+    end
 
     @mutex = Sync::Mutex.new
     @packets = [] of Packet

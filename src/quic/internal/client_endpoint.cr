@@ -55,8 +55,8 @@ module QUIC
 
     # `Receiver`
 
-    def receive(link : Link, data : Bytes, remote : Socket::IPAddress) : Nil
-      @session.try(&.deliver(data.dup, link, remote))
+    def receive(link : Link, data : Bytes, remote : Socket::IPAddress, local : Socket::IPAddress) : Nil
+      @session.try(&.deliver(data.dup, link, remote, local))
     end
 
     def receive_error(link : Link, error : IO::Error) : Nil
@@ -66,15 +66,35 @@ module QUIC
     # `Endpoint`
 
     def transmit(data : Bytes, path : Ngtcp2::Path) : Nil
-      links = @links
-      link = links.size == 1 ? links[0] : links.find { |candidate| candidate.local_address == path.local }
+      link = find_link(path.local)
       return unless link
-      error = link.transmit(data, path)
+      handle_transmit_error(link.transmit(data, path), path.remote)
+    end
+
+    def transmit(batch : PacketBatch) : Nil
+      packets = batch.packets
+      return if packets.empty?
+      first_local = packets[0][1].local
+      if packets.all? { |_, path| path.local == first_local }
+        link = find_link(first_local)
+        return unless link
+        handle_transmit_error(link.transmit_batch(packets), packets[0][1].remote)
+      else
+        batch.each { |packet, path| transmit(packet, path) }
+      end
+    end
+
+    private def find_link(local : Socket::IPAddress) : Link?
+      links = @links
+      links.size == 1 ? links[0] : links.find(&.matches?(local))
+    end
+
+    private def handle_transmit_error(error : Errno, remote : Socket::IPAddress) : Nil
       case error
       when .none?, .emsgsize?, .enobufs?
         # Sent, or lost.
       else
-        @session.try(&.unreachable(IO::Error.from_os_error("Sending to #{path.remote} failed", error)))
+        @session.try(&.unreachable(IO::Error.from_os_error("Sending to #{remote} failed", error)))
       end
     end
 

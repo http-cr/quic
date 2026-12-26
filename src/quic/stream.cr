@@ -82,6 +82,8 @@ module QUIC
     # Memory reserved for *outgoing* and *in_flight*, beyond what is guaranteed.
     @reserved = 0_i64
     @written = 0_i64
+    # Highest stream byte offset currently holding upper-layer send credit.
+    @credited = 0_i64
     @end_sent = false
     # Whether the end was in a frame of its own.
     @end_sent_alone = false
@@ -91,6 +93,7 @@ module QUIC
     @end_alone_acknowledged = false
     @end_acknowledged = false
     @blocked = false
+    @credit_blocked = false
     # How much the peer still gets after a reset, and the code of that.
     @reliable_size = 0_i64
     @own_reset_code = 0_u64
@@ -351,8 +354,22 @@ module QUIC
           chosen = yield room
           if chosen > 0
             @outgoing.push(slice[0, chosen])
+            previous = @written
             @written += chosen
-            @session.schedule(self)
+            if @credited == previous
+              @credited = @written
+              if @blocked
+                release_unsent_credit
+              else
+                @session.schedule(self)
+              end
+            elsif @meter.try(&.release(@written, previous))
+              @session.resume_credit_blocked
+              @session.schedule(self) unless @blocked
+            else
+              @credited += chosen
+              @session.schedule(self) unless @blocked
+            end
           end
           chosen
         ensure
@@ -594,12 +611,24 @@ module QUIC
 
     # Forgets what was not sent, except for the first *keep* bytes.
     private def discard_outgoing(*, keep : Int64 = 0_i64) : Nil
-      written, unsent = @written, @outgoing.bytesize
+      unsent = @outgoing.bytesize
       @outgoing.truncate(keep)
       @written -= unsent - @outgoing.bytesize
       give_back_memory
       @writers.wake
-      @meter.try(&.discarded(written, @written))
+      if @credited > @written
+        @meter.try(&.discarded(@credited, @written))
+        @credited = @written
+        @session.resume_credit_blocked
+      end
+    end
+
+    private def release_unsent_credit : Nil
+      sent = @written - @outgoing.bytesize
+      return unless @credited > sent
+      return unless @meter.try(&.release(@credited, sent))
+      @credited = sent
+      @session.resume_credit_blocked
     end
 
     private def forget_writing : Nil
@@ -690,7 +719,7 @@ module QUIC
       if !@attached || @write_state.reset?
         Scheduler::Queue::None
       elsif !@outgoing.empty?
-        @blocked ? Scheduler::Queue::None : Scheduler::Queue::Data
+        (@blocked || @credit_blocked) ? Scheduler::Queue::None : Scheduler::Queue::Data
       elsif @write_state.ending? && !@end_sent
         Scheduler::Queue::Ending
       else
@@ -700,10 +729,24 @@ module QUIC
 
     # :nodoc:
     #
-    # The data to send next, and whether the stream ends after it.
-    def next_data : {Bytes, Bool}
+    # The data to send next, and whether the stream ends after it. Returns nil
+    # if the stream needs upper-layer send credit that is not available yet.
+    def next_send_data : {Bytes, Bool}?
       data = @outgoing.first
-      {data, @write_state.ending? && data.size == @outgoing.bytesize}
+      sent = @written - @outgoing.bytesize
+      available = Math.max(@credited - sent, 0_i64)
+      if available < data.size
+        need = (data.size - available).to_i32
+        granted = (meter = @meter) ? meter.claim(sent + available, need) : need
+        @credited += granted
+        available += granted
+      end
+      if available == 0 && !data.empty?
+        self.credit_blocked = true
+        return nil
+      end
+      chunk = available < data.size ? data[0, available] : data
+      {chunk, @write_state.ending? && chunk.size == @outgoing.bytesize}
     end
 
     # :nodoc:
@@ -743,6 +786,15 @@ module QUIC
 
     # :nodoc:
     def blocked=(@blocked : Bool)
+      release_unsent_credit if @blocked
+      @session.schedule(self)
+    end
+
+    # :nodoc:
+    getter? credit_blocked : Bool
+
+    # :nodoc:
+    def credit_blocked=(@credit_blocked : Bool)
       @session.schedule(self)
     end
 

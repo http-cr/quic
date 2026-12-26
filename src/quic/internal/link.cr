@@ -16,10 +16,16 @@ module QUIC
     @reader : UDPSocket
     # For replacing the reader, and closing.
     @mutex = Sync::Mutex.new
+    @wildcard : Bool
 
     def initialize(@socket : UDPSocket)
       @reader = @socket
       @local_address = @socket.local_address
+      @wildcard = @socket.pktinfo?
+    end
+
+    def matches?(local : Socket::IPAddress) : Bool
+      @local_address == local || (@wildcard && @local_address.family == local.family && @local_address.port == local.port)
     end
 
     def self.bind(address : Socket::IPAddress, buffer_size : Int32) : self
@@ -47,14 +53,23 @@ module QUIC
     # Reads until the socket is closed, and passes everything to *receiver*. Packets
     # of more than *max_size* bytes are cut off, and so will be dropped.
     def read(receiver : Receiver, max_size : Int32) : Nil
+      {% if flag?(:linux) %}
+        read_batched(receiver, max_size)
+      {% else %}
+        read_single(receiver, max_size)
+      {% end %}
+    end
+
+    private def read_single(receiver : Receiver, max_size : Int32) : Nil
       buffer = Bytes.new(max_size)
+      port = @local_address.port
       count = errors = 0
       until @socket.closed?
         begin
-          if packet = @reader.receive?(buffer)
-            size, remote = packet
+          if packet = @reader.receive?(buffer, port)
+            size, remote, local = packet
             errors = 0
-            receiver.receive(self, buffer[0, size], remote)
+            receiver.receive(self, buffer[0, size], remote, local || @local_address)
           else
             renew_reader
           end
@@ -69,6 +84,28 @@ module QUIC
       end
     end
 
+    {% if flag?(:linux) %}
+      private def read_batched(receiver : Receiver, max_size : Int32) : Nil
+        buffers = Array.new(BURST) { Bytes.new(max_size) }
+        port = @local_address.port
+        errors = 0
+        until @socket.closed?
+          begin
+            ok = @reader.receive_batch(buffers, port) do |data, remote, local|
+              errors = 0
+              receiver.receive(self, data, remote, local || @local_address)
+            end
+            renew_reader unless ok
+          rescue error : IO::Error
+            return if @socket.closed?
+            receiver.receive_error(self, error)
+            sleep 10.milliseconds if (errors += 1) > MAX_ERRORS
+          end
+          Fiber.yield
+        end
+      end
+    {% end %}
+
     # Lets the event loop forget that there was an error.
     private def renew_reader : Nil
       @mutex.synchronize do
@@ -82,6 +119,11 @@ module QUIC
     # Sends a packet. Errors count as packet loss, which QUIC recovers from.
     def transmit(data : Bytes, path : Ngtcp2::Path) : Errno
       @socket.transmit(data, path)
+    end
+
+    # Sends a batch of packets.
+    def transmit_batch(packets : Array({Bytes, Ngtcp2::Path})) : Errno
+      @socket.transmit_batch(packets)
     end
 
     def close : Nil

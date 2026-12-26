@@ -5,7 +5,7 @@ private class Recorder
   getter packets = Channel(String).new(100)
   getter errors = Atomic(Int32).new(0)
 
-  def receive(link, data, remote) : Nil
+  def receive(link, data, remote, local) : Nil
     packets.send(String.new(data))
   end
 

@@ -404,4 +404,31 @@ describe "QUIC review regressions" do
     expect_raises(ArgumentError, "on_server_name") { server.add_host("server.example", Fixtures.server_context) }
     server.close
   end
+
+  it "preserves the actual destination local IP via IP_PKTINFO on wildcard binds" do
+    seen_local = Channel(Socket::IPAddress).new(2)
+    {"0.0.0.0" => "127.0.0.1", "::" => "::1"}.each do |wildcard, loopback|
+      server = QUIC::Server.new(Fixtures.server_context)
+      server.handle("spec") do |session|
+        seen_local.send(session.local_address)
+        ECHO.call(session)
+      end
+      address = server.bind(wildcard, 0)
+      spawn { server.listen }
+      begin
+        Fixtures.client.connect(loopback, address.port) do |session|
+          session.open_stream do |stream|
+            stream << "pktinfo"
+            stream.close_write
+            stream.gets_to_end.should eq "pktinfo"
+          end
+        end
+        local = receive(seen_local)
+        local.address.should eq loopback
+        local.port.should eq address.port
+      ensure
+        server.close
+      end
+    end
+  end
 end

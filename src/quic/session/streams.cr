@@ -179,5 +179,29 @@ module QUIC
       return unless connection = connection?
       kind.bidirectional? ? connection.extend_max_streams_bidi(1) : connection.extend_max_streams_uni(1)
     end
+
+    # Wakes streams whose sending was paused waiting for upper-layer send credit
+    # (`Stream::Meter#claim`). Safe to call from any fiber without the session lock.
+    def resume_streams : Nil
+      resumed = synchronize do
+        next false if @close_reason
+        resume_credit_blocked
+      end
+      wake if resumed
+    end
+
+    # :nodoc:
+    #
+    # Called with the session lock held.
+    def resume_credit_blocked : Bool
+      resumed = false
+      @streams.each_value do |stream|
+        if stream.credit_blocked?
+          stream.credit_blocked = false
+          resumed = true
+        end
+      end
+      resumed
+    end
   end
 end

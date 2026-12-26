@@ -22,6 +22,20 @@ module QUIC
       def discarded(from : Int64, to : Int64) : Nil
       end
 
+      # The stream became blocked on its QUIC stream window while bytes in *to...from*
+      # remain unsent in the buffer. Return true if the meter released send credit for
+      # those bytes and expects `#claim` to re-acquire credit before they are sent.
+      def release(from : Int64, to : Int64) : Bool
+        false
+      end
+
+      # Requests send credit for up to *size* previously released bytes starting
+      # at stream offset *offset*. Returns how many bytes may be sent now
+      # (`0..size`).
+      def claim(offset : Int64, size : Int32) : Int32
+        size
+      end
+
       # A stream of the peer is over, and the application is done with it, so that the peer may
       # open another one.
       def released : Nil

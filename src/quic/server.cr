@@ -84,9 +84,8 @@ module QUIC
     # different addresses, also while listening.
     #
     # `"0.0.0.0"` stands for all IPv4 addresses, and `"::"` for all IPv6 addresses
-    # only. On machines with several addresses, better give each of them: replies
-    # come from the address that the system prefers, which may not be the one that
-    # the client used.
+    # only. On macOS and Linux, wildcard binds use `IP_PKTINFO` / `IPV6_PKTINFO`
+    # so replies are sent from the exact local address the client sent to.
     def bind(host : String, port : Int32) : Socket::IPAddress
       error = nil
       Socket::Addrinfo.udp(host, port) do |info|

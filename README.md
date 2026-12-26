@@ -402,9 +402,7 @@ under load.
 ## Limitations
 
 - No Windows.
-- A server bound to `0.0.0.0` or `::` answers from the address that the system
-  prefers. If the machine has several, bind to each.
-- Packets are sent one by one, without segmentation offload, and without ECN marks in either direction.
+- On Linux, packet sends and receives are batched with `sendmmsg`/`recvmmsg`, without UDP GSO or ECN marks.
 - Servers cannot announce a preferred address.
 - The end of a connection by a client that is not established yet carries no
   application code (RFC 9000 section 10.2.3).

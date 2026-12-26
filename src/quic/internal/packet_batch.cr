@@ -9,7 +9,7 @@ module QUIC
 
     @memory : Bytes
     @used = 0
-    @packets = [] of {Bytes, Ngtcp2::Path}
+    getter packets = [] of {Bytes, Ngtcp2::Path}
 
     def initialize(@packet_size : Int32)
       @memory = Bytes.new(QUANTUM + @packet_size)
