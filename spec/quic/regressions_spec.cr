@@ -337,4 +337,71 @@ describe "QUIC review regressions" do
       client.dropped_packets.should eq 0
     end
   end
+
+  it "does not busy-loop the driver when draining an unacknowledged reset against a silent peer" do
+    with_server(ECHO) do |port|
+      Network.open(port) do |network|
+        client = Fixtures.client.connect("127.0.0.1", network.port)
+        begin
+          stream = client.open_stream
+          stream << "hi"
+          stream.read_fully(Bytes.new(2))
+          network.drop = ->(_from_client : Bool, _data : Bytes) { true }
+          stream.reset(7)
+          stream.close
+          before = Process.times
+          client.drain(600.milliseconds).should be_false
+          after = Process.times
+          cpu = (after.utime - before.utime) + (after.stime - before.stime)
+          cpu.should be < 0.25
+        ensure
+          client.close
+        end
+      end
+    end
+  end
+
+  it "drains a half-open stream reset under steady datagram traffic at 20ms RTT" do
+    with_server(->(session : QUIC::Session) {
+      stream = session.accept_stream(LIMIT)
+      session.wait_closed(LIMIT)
+      stream.try(&.close)
+    }) do |port|
+      Network.open(port) do |network|
+        network.delay = 10.milliseconds
+        client = Fixtures.client.connect("127.0.0.1", network.port)
+        stop = Atomic(Bool).new(false)
+        done = Channel(Nil).new(1)
+        spawn do
+          payload = Bytes.new(200, 1_u8)
+          until stop.get
+            client.send_datagram?(payload)
+            sleep 5.milliseconds
+          end
+          done.send(nil)
+        end
+        begin
+          stream = client.open_stream
+          stream << "hello"
+          sleep 40.milliseconds
+          # Half-open reset: stream stays open for reading while write side is reset.
+          stream.reset(9)
+          client.drain(2.seconds).should be_true
+          stream.close
+        ensure
+          stop.set(true)
+          done.receive
+          client.close
+        end
+      end
+    end
+  end
+
+  it "rejects Server#add_host immediately when the main context has on_server_name" do
+    main = Fixtures.server_context
+    main.on_server_name { |_| nil }
+    server = QUIC::Server.new(main)
+    expect_raises(ArgumentError, "on_server_name") { server.add_host("server.example", Fixtures.server_context) }
+    server.close
+  end
 end

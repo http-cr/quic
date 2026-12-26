@@ -78,6 +78,8 @@ module QUIC
     @acked_control_epoch = 0_u64
     @control_losses = 0_u64
     @control_sent_at = 0_u64
+    # Bytes in flight that were sent after the control frames.
+    @sent_after_control = 0_u64
     @pending_controls = {} of Int64 => UInt8
 
     # :nodoc:
@@ -125,7 +127,8 @@ module QUIC
       return false unless @queued_datagrams.empty?
       return true unless connection = connection?
       if @acked_control_epoch < @control_epoch
-        @unsettled = true
+        # Otherwise an acknowledgement, a loss or a probe wakes the driver.
+        @unsettled = connection.stats.bytes_in_flight == 0
         return false
       end
       @streams.each_value do |stream|

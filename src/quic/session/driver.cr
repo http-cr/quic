@@ -98,14 +98,24 @@ module QUIC
         @flushed_control_epoch = @acked_control_epoch
         @control_losses = stats.packets_lost
       end
+      @sent_after_control += stats.bytes_in_flight - before if stats.bytes_in_flight > before
       if @flushed_control_epoch < epoch && !more && control_flushed?(connection, stats, before, now)
         @flushed_control_epoch = epoch
         @control_losses = stats.packets_lost
         @control_sent_at = now
+        @sent_after_control = 0_u64
       end
-      return unless @flushed_control_epoch > @acked_control_epoch && stats.bytes_in_flight == 0
+      return unless @flushed_control_epoch > @acked_control_epoch
+      return unless stats.bytes_in_flight == 0 || outlived_loss?(connection, stats, now)
       @acked_control_epoch = @flushed_control_epoch
       @pending_controls.clear if @acked_control_epoch == @control_epoch
+    end
+
+    # Whether something sent later was acknowledged, so long after the control frames
+    # that they would count as lost by now if they had not been.
+    private def outlived_loss?(connection, stats, now) : Bool
+      stats.bytes_in_flight < @sent_after_control &&
+        now >= @control_sent_at + (connection.pto * 3).total_nanoseconds.to_u64
     end
 
     private def control_flushed?(connection, stats, before, now) : Bool

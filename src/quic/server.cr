@@ -59,9 +59,13 @@ module QUIC
     # Sessions of all hosts have the same handlers, which can look at
     # `Session#server_name`.
     #
-    # Raises `ArgumentError` if *name* is not a DNS name, and `Error` if the server is
+    # Raises `ArgumentError` if *name* is not a DNS name or if the main context
+    # already has an `on_server_name` hook, and `Error` if the server is
     # listening already.
     def add_host(name : String, context : OpenSSL::SSL::Context::Server) : self
+      if @context.@sni_callback_box
+        raise ArgumentError.new("Cannot combine add_host with on_server_name on the main context")
+      end
       name = Ngtcp2::ServerTLS.normalize_host(name)
       configure { @hosts[name] = context }
       self

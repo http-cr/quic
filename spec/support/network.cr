@@ -10,6 +10,7 @@ class Network
   property loss = 0.0
   property duplication = 0.0
   property reordering = 0.0
+  property delay : Time::Span = Time::Span::ZERO
   # If set, packets of all other clients are dropped.
   property only_client : Socket::IPAddress?
   getter dropped = 0
@@ -95,7 +96,12 @@ class Network
       return
     end
     @forwarded += 1
-    if @random.rand < @reordering
+    if @delay > Time::Span::ZERO
+      spawn do
+        sleep @delay
+        attempt(data, send)
+      end
+    elsif @random.rand < @reordering
       # Others overtake it meanwhile.
       spawn do
         sleep 5.milliseconds
