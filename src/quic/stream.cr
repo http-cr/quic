@@ -322,23 +322,28 @@ module QUIC
     # Same as `#write`, but takes only as much of *slice* as there is room for, and waits
     # only if there is none. Returns how much that was.
     def write_some(slice : Bytes) : Int32
+      write_some(slice, &.itself)
+    end
+
+    # Same, but the block is given for how much there is room, and returns how much of that
+    # to write, maybe 0.
+    #
+    # It is called while the session is locked, like the methods of `Meter`, and not at all
+    # if the stream cannot be written any more.
+    def write_some(slice : Bytes, & : Int32 -> Int32) : Int32
       raise IO::Error.new("Stream cannot be written") unless writable?
       return 0 if slice.empty?
       size = @session.synchronize do
-        room = wait_writable(slice.size)
-        @outgoing.push(slice[0, room])
-        @written += room
-        @session.schedule(self)
-        room
+        chosen = yield wait_writable(slice.size)
+        if chosen > 0
+          @outgoing.push(slice[0, chosen])
+          @written += chosen
+          @session.schedule(self)
+        end
+        chosen
       end
-      @session.wake
+      @session.wake if size > 0
       size
-    end
-
-    # Raises what `#write` would raise now, without waiting for anything.
-    def check_writable : Nil
-      raise IO::Error.new("Stream cannot be written") unless writable?
-      @session.synchronize { check_write_state }
     end
 
     # Returns how many of *size* bytes can be written.
@@ -346,7 +351,10 @@ module QUIC
       deadline = nil
       timed_out = false
       loop do
-        check_write_state
+        @stop_code.try { |code| raise StopSending.new(code) }
+        raise IO::Error.new("Closed stream") if @closed || @write_state.ending?
+        check_connection
+        raise IO::Error.new("Stream was reset") if @write_state.given_up?
         room = room_for(size)
         return room if room > 0
         raise IO::TimeoutError.new("Write timed out") if timed_out
@@ -354,13 +362,6 @@ module QUIC
         # Writers are not woken for small amounts of room, so look again.
         timed_out = !@session.wait(@writers, deadline)
       end
-    end
-
-    private def check_write_state : Nil
-      @stop_code.try { |code| raise StopSending.new(code) }
-      raise IO::Error.new("Closed stream") if @closed || @write_state.ending?
-      check_connection
-      raise IO::Error.new("Stream was reset") if @write_state.given_up?
     end
 
     # Returns how many of *size* bytes there is room for, and reserves memory for them.
@@ -486,8 +487,9 @@ module QUIC
       code = Session.check_code(code)
       raise IO::Error.new("Stream cannot be written") unless writable?
       @session.synchronize do
-        raise ArgumentError.new("reliable_size out of range: #{reliable_size}") unless 0 <= reliable_size <= @written
+        # Then what was written may count less already.
         return if @write_state.given_up? || @end_acknowledged
+        raise ArgumentError.new("reliable_size out of range: #{reliable_size}") unless 0 <= reliable_size <= @written
         @own_reset_code = code
         @reliable_size = reliable_size.to_i64 if @session.can_reset_reliably?
         @write_state = WriteState::Resetting

@@ -268,6 +268,19 @@ describe QUIC::Stream do
       end
     end
 
+    it "come too late when the peer has asked to stop" do
+      config = QUIC::Config.new
+      config.stream_window = config.max_stream_window = 1000
+      with_sessions(QUIC::Config.new, config) do |client, server|
+        local, remote = stream_pair(client, server)
+        local.write(Bytes.new(5000))
+        remote.stop_sending(1)
+        eventually { !local.stop_code.nil? }
+        # Less than that was sent.
+        local.reset(0, reliable_size: 5000)
+      end
+    end
+
     if Ngtcp2.reset_stream_at?
       it "deliver the beginning of a stream that nobody knew of" do
         with_sessions(reliable_config, reliable_config) do |client, server|
@@ -376,10 +389,23 @@ describe QUIC::Stream do
         stream.write_some(Bytes.empty).should eq 0
         stream.write_some(Bytes.new(5000)).should eq 1000
         stream.bytes_written.should eq 1000
-        stream.check_writable
         stream.close_write
         expect_raises(IO::Error, "Closed stream") { stream.write_some(Bytes.new(1)) }
-        expect_raises(IO::Error, "Closed stream") { stream.check_writable }
+      end
+    end
+
+    it "takes as much as the block wants" do
+      config = QUIC::Config.new
+      config.send_buffer_size = 1000
+      with_sessions(config) do |client, server|
+        local, remote = stream_pair(client, server)
+        rooms = [] of Int32
+        local.write_some("abcdef".to_slice) { |room| rooms << room; 0 }.should eq 0
+        local.write_some("abcdef".to_slice) { |room| rooms << room; 3 }.should eq 3
+        rooms.should eq [6, 6]
+        local.close_write
+        remote.gets_to_end.should eq "abc"
+        expect_raises(IO::Error, "Closed stream") { local.write_some(Bytes.new(1)) { fail "called" } }
       end
     end
   end
