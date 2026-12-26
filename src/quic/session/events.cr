@@ -38,9 +38,9 @@ module QUIC
       callbacks.on_extend_max_stream_data { |_, id| @streams[id]?.try(&.blocked=(false)) }
       callbacks.on_extend_max_local_streams_bidi { |_, _| @openers.wake }
       callbacks.on_extend_max_local_streams_uni { |_, _| @openers.wake }
-      callbacks.on_datagram do |connection, data|
-        application_ready(connection)
-        store_datagram(data)
+      callbacks.on_datagram do |connection, data, early|
+        application_ready(connection) if !early || @config.early_datagrams?
+        store_datagram(data, early)
       end
       callbacks.on_path_validation { |_, path, result| path_validated(path, result) }
       if server?
@@ -88,6 +88,7 @@ module QUIC
       @ready = true
       @alpn = connection.alpn
       @server_name = connection.server_name.try(&.downcase)
+      @peer_certificate ||= connection.peer_certificate
     end
 
     private def stream_opened(connection, id) : Nil
@@ -113,25 +114,32 @@ module QUIC
 
     # Passes on what happened. Called by the driver without the lock.
     private def report_events : Nil
-      ready = established = closed = false
-      added, removed, ticket, token = synchronize do
-        ready = @ready && !@ready_reported
-        established = @established && !@established_reported
-        closed = !@close_reason.nil? && !@closed_reported
-        @closed_reported ||= closed
-        @ready_reported ||= ready
-        @established_reported ||= established
-        events = {@added_ids, @removed_ids, @new_ticket, @new_token}
-        @added_ids = [] of Ngtcp2::ConnectionID unless @added_ids.empty?
-        @removed_ids = [] of Ngtcp2::ConnectionID unless @removed_ids.empty?
-        @new_ticket = @new_token = nil
-        events
-      end
+      ready, established, closed, wake_budget, added, removed, ticket, token = take_pending_events
+      @endpoint.budget.wake_waiters if wake_budget
       @endpoint.update_routes(self, added, removed) unless added.empty? && removed.empty?
       @endpoint.session_established(self) if established
       @endpoint.session_ready(self) if ready
       @endpoint.remember(self, ticket, token) if ticket || token
       @endpoint.session_closed(self) if closed
+    end
+
+    private def take_pending_events
+      synchronize do
+        ready = @ready && !@ready_reported
+        established = @established && !@established_reported
+        closed = !@close_reason.nil? && !@closed_reported
+        wake_budget = @budget_wake_pending
+        @budget_wake_pending = false
+        @closed_reported ||= closed
+        @ready_reported ||= ready
+        @established_reported ||= established
+        added, removed = @added_ids, @removed_ids
+        @added_ids = [] of Ngtcp2::ConnectionID unless @added_ids.empty?
+        @removed_ids = [] of Ngtcp2::ConnectionID unless @removed_ids.empty?
+        ticket, token = @new_ticket, @new_token
+        @new_ticket = @new_token = nil
+        {ready, established, closed, wake_budget, added, removed, ticket, token}
+      end
     end
   end
 end

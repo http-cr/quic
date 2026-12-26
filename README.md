@@ -334,12 +334,14 @@ others still get on then, but slowly: with 4 KB per stream and round trip. Limit
 connections per client in front of the server, or set `write_timeout` for streams, if
 that matters. A server holds at most
 
-    memory_limit + connections × (connection_window + streams × 4 KB)
+    memory_limit + connections × (connection_window + streams × 4 KB + queues)
 
-With the defaults, this is 512 MB and 1.5 MB for every connection that leaves 256
-streams unread and unsent. If that is too much for `max_connections`, 10 000 by default,
-lower the number of connections or streams, or the window. The garbage collector needs
-additional memory, usually about as much again.
+where `queues` covers per-connection datagram queues (`datagram_receive_queue` and
+`datagram_send_queue`, up to ~370 KB with defaults when datagrams are enabled) and
+`packet_queue` (up to ~1.5 MB). With the defaults, this is 512 MB plus roughly 1.5–3.5 MB
+for every connection that leaves streams and queues full. If that is too much for
+`max_connections`, 10 000 by default, lower the number of connections or streams, or the
+window. The garbage collector needs additional memory, usually about as much again.
 
 When the memory is used up, peers have to wait until the application has read what they
 sent before. Then streams that are not read do hold up others of their connection, once
@@ -399,7 +401,7 @@ under load.
 - No Windows.
 - A server bound to `0.0.0.0` or `::` answers from the address that the system
   prefers. If the machine has several, bind to each.
-- Packets are sent one by one, without segmentation offload, and without ECN marks.
+- Packets are sent one by one, without segmentation offload, and without ECN marks in either direction.
 - Servers cannot announce a preferred address.
 - The end of a connection by a client that is not established yet carries no
   application code (RFC 9000 section 10.2.3).

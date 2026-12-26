@@ -15,6 +15,16 @@ module QUIC
     # What `#write_close` wrote, to be sent again when packets keep coming.
     @close_packet : Bytes?
     @linger = Time::Span.zero
+    @dropped_packets = Atomic(UInt64).new(0)
+    @in_ngtcp2 = false
+    @budget_wake_pending = false
+    @closed_cancel = Channel(Nil).new
+
+    # How many received packets were dropped because the session's packet queue
+    # (`Config#packet_queue`) was full.
+    def dropped_packets : UInt64
+      @dropped_packets.get
+    end
 
     # Starts the fiber that drives the session. It alone reads packets, handles
     # timers and writes packets; everyone else changes the state and wakes it.
@@ -26,7 +36,7 @@ module QUIC
     #
     # Takes a received packet. Called on the fiber that reads the socket.
     def deliver(data : Bytes, link : Link, remote : Socket::IPAddress) : Nil
-      @inbox.push(Inbox::Packet.new(data, link, remote))
+      @dropped_packets.add(1) unless @inbox.push(Inbox::Packet.new(data, link, remote))
       wake
     end
 
@@ -58,9 +68,12 @@ module QUIC
 
       timeout = nil
       busy = false
+      flushed_control_epoch : UInt64? = nil
       @endpoint.batches.use do |batch|
         synchronize do
+          epoch = @control_epoch
           attempt { |connection| busy = send(connection, batch) }
+          flushed_control_epoch = epoch if !busy && epoch > @flushed_control_epoch
           if @close_reason
             attempt_close(batch)
           else
@@ -71,10 +84,23 @@ module QUIC
         report_events
         batch.each { |packet, path| @endpoint.transmit(packet, path) }
       end
+      if epoch = flushed_control_epoch
+        mark_control_flushed(epoch)
+      end
 
       return if synchronize { @terminated }
       # Other fibers get their turn, no matter how fast packets come and go.
       busy || !@inbox.empty? ? Fiber.yield : @wakeup.wait(timeout)
+    end
+
+    private def mark_control_flushed(epoch : UInt64) : Nil
+      synchronize do
+        @flushed_control_epoch = Math.max(@flushed_control_epoch, epoch)
+        if (connection = connection?) && connection.stats.bytes_in_flight == 0
+          @acked_control_epoch = Math.max(@acked_control_epoch, @flushed_control_epoch)
+        end
+        @changes.wake if @draining > 0 && delivered?
+      end
     end
 
     # Runs the block unless the session is over, and ends it if the block fails.
@@ -106,23 +132,32 @@ module QUIC
     private def receive(connection) : Nil
       @packets = @inbox.swap(@packets)
       @quiet = false unless @packets.empty?
-      @packets.each do |packet|
-        path = @path
-        unless path.remote == packet.remote && path.local == packet.link.local_address
-          path = Ngtcp2::Path.new(packet.link.local_address, packet.remote)
-          @path_changed = true
+      @in_ngtcp2 = true
+      begin
+        @packets.each do |packet|
+          path = @path
+          unless path.remote == packet.remote && path.local == packet.link.local_address
+            path = Ngtcp2::Path.new(packet.link.local_address, packet.remote)
+            @path_changed = true
+          end
+          connection.read_packet(path, packet.data)
+          @heard_of_peer = true
         end
-        connection.read_packet(path, packet.data)
-        @heard_of_peer = true
-      end
-      note_life(connection) unless @packets.empty?
-      if (expiry = connection.expiry) && expiry <= (now = Ngtcp2.timestamp)
-        @quiet = false
-        connection.handle_expiry(now)
+        note_life(connection) unless @packets.empty?
+        if (expiry = connection.expiry) && expiry <= (now = Ngtcp2.timestamp)
+          @quiet = false
+          connection.handle_expiry(now)
+        end
+      ensure
+        @in_ngtcp2 = false
       end
       if @path_changed
         @path = connection.path
         @path_changed = false
+      end
+      if @acked_control_epoch < @flushed_control_epoch && connection.stats.bytes_in_flight == 0
+        @acked_control_epoch = @flushed_control_epoch
+        @changes.wake if @draining > 0 && delivered?
       end
     ensure
       @packets.clear
@@ -141,12 +176,30 @@ module QUIC
     # sent since it arrived, and nobody can see what came with it.
     private def verify_peer : Nil
       verifier, certificate = @verifier, @peer_certificate
-      accepted = begin
-        verifier && certificate && verifier.call(certificate)
-      rescue ex
-        Log.error(exception: ex) { "Certificate verifier failed" }
-        false
+      accepted = false
+      timed_out = false
+      cancelled = false
+      if verifier && certificate
+        done = Channel(Bool).new(1)
+        spawn(name: "QUIC certificate verifier") do
+          result = begin
+            verifier.call(certificate)
+          rescue ex
+            Log.error(exception: ex) { "Certificate verifier failed" }
+            false
+          end
+          done.send(result)
+        end
+        select
+        when result = done.receive
+          accepted = result
+        when @closed_cancel.receive?
+          cancelled = true
+        when timeout(@config.handshake_timeout)
+          timed_out = true
+        end
       end
+      return if cancelled
       synchronize do
         if accepted
           @verifying = false
@@ -154,6 +207,8 @@ module QUIC
           @acceptors.wake
           @datagram_receivers.wake
           @arrival_waiters.wake
+        elsif timed_out
+          end_session(CloseReason.new(:handshake_timeout))
         else
           # From here on, the same as if OpenSSL did not accept it.
           alert = 42_u8 # bad_certificate
@@ -171,13 +226,18 @@ module QUIC
       quantum = Math.min(connection.send_quantum, PacketBatch::QUANTUM)
       size = 0
       more = true
-      while more && size < quantum && !batch.full?
-        @prefer_datagrams = !@prefer_datagrams
-        result = write_packet(connection, batch.buffer, now)
-        if more = result.packet?
-          batch.add(result.size, connection.send_path)
-          size += result.size
+      @in_ngtcp2 = true
+      begin
+        while more && size < quantum && !batch.full?
+          @prefer_datagrams = !@prefer_datagrams
+          result = write_packet(connection, batch.buffer, now)
+          if more = result.packet?
+            batch.add(result.size, connection.send_path)
+            size += result.size
+          end
         end
+      ensure
+        @in_ngtcp2 = false
       end
       # For pacing: this was one burst.
       connection.update_packet_tx_time(now)

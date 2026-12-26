@@ -24,10 +24,10 @@ module QUIC
       @budget.available(@held) >= size
     end
 
-    def give_back(size : Int64) : Nil
-      return unless size > 0
+    def give_back(size : Int64, *, defer_wake : Bool = false) : Bool
+      return false unless size > 0
       @held -= size
-      @budget.give_back(size)
+      @budget.give_back(size, defer_wake: defer_wake)
     end
 
     def finalize

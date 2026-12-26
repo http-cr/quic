@@ -104,7 +104,7 @@ module QUIC
     # Sends one datagram. Returns the error, if any.
     def transmit(data : Bytes, path : Ngtcp2::Path) : Errno
       waits = 0
-      @fd_lock.write do
+      @fd_lock.reference do
         loop do
           sent =
             if @connected

@@ -14,7 +14,10 @@ module QUIC
     # To handle all streams, use `#each_stream` or `#handle_streams` instead of a loop: a
     # variable that is assigned in a loop is the same one every time, so if a fiber
     # started there uses it, it may get the stream of a later round.
-    def accept_stream(timeout : Time::Span? = nil) : Stream?
+    # If *hold* is true, the stream is held atomically as it is accepted (see
+    # `Stream#hold`), so even a stream that was already reset counts against the
+    # peer's limit until `Stream#release` or `Stream#close`.
+    def accept_stream(timeout : Time::Span? = nil, *, hold : Bool = false) : Stream?
       deadline = deadline(timeout)
       released = false
       stream = synchronize do
@@ -22,7 +25,7 @@ module QUIC
           return if @close_reason
           wait(@acceptors, deadline) || raise IO::TimeoutError.new("Accept timed out")
         end
-        @accepted.shift.tap { |accepted| released = accepted.accept }
+        @accepted.shift.tap { |accepted| released = accepted.accept(hold: hold) }
       end
       wake if released
       stream
@@ -40,8 +43,8 @@ module QUIC
     #   end
     # end
     # ```
-    def each_stream(& : Stream ->) : Nil
-      while stream = accept_stream
+    def each_stream(*, hold : Bool = false, & : Stream ->) : Nil
+      while stream = accept_stream(hold: hold)
         yield stream
       end
     end
@@ -65,7 +68,7 @@ module QUIC
     def handle_streams(*, error_code : Int = 0, &block : Stream ->) : Nil
       code = Session.check_code(error_code)
       WaitGroup.wait do |group|
-        each_stream do |stream|
+        each_stream(hold: true) do |stream|
           group.spawn(name: "QUIC stream") { handle(stream, code, block) }
         end
       end

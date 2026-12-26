@@ -47,10 +47,19 @@ module QUIC
     end
 
     # Gives back *size* bytes. Wakes the sessions that wait when it is worth it.
-    def give_back(size : Int64) : Nil
+    # If *defer_wake* is true, returns whether `#wake_waiters` should be called
+    # once out of C callbacks, avoiding taking `@mutex` inside C.
+    def give_back(size : Int64, *, defer_wake : Bool = false) : Bool
       forget(size)
-      return unless @any_waiting.get
-      wake if @released.add(size) + size >= @limit // 16
+      return false unless @any_waiting.get
+      return false unless @released.add(size) + size >= @limit // 16
+      return true if defer_wake
+      wake
+      false
+    end
+
+    def wake_waiters : Nil
+      wake
     end
 
     # Same as `#give_back`, but locks nothing, so that a finalizer can do it.

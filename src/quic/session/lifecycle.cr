@@ -35,9 +35,11 @@ module QUIC
     end
 
     # Waits until the peer has acknowledged everything that was written to the
-    # streams so far, including their ends if they are closed, and until queued
-    # datagrams are sent. Returns false if it has not after *timeout*, or if the
-    # connection is over. `Stream#wait_closed` does this for a single stream.
+    # streams so far, including their ends if they are closed, until pending
+    # RESET_STREAM and STOP_SENDING frames have been transmitted, and until
+    # queued datagrams are sent. Returns false if it has not after *timeout*, or
+    # if the connection is over. `Stream#wait_closed` does this for a single
+    # stream.
     #
     # That the peer has the data does not mean that its application has read it.
     # If that matters, wait for an answer, or for the peer to close the connection.
@@ -67,11 +69,25 @@ module QUIC
     @sent_at = 0_u64
     # Whether `#delivered?` was false only because it is too early to tell.
     @unsettled = false
+    # Incremented when a RESET_STREAM or STOP_SENDING frame is queued in ngtcp2;
+    # `@flushed_control_epoch` catches up once the driver transmits the packet,
+    # and `@acked_control_epoch` once it is acknowledged.
+    @control_epoch = 0_u64
+    @flushed_control_epoch = 0_u64
+    @acked_control_epoch = 0_u64
+
+    # :nodoc:
+    def note_control_frame : Nil
+      @control_epoch += 1
+      @quiet = false
+    end
 
     private def delivered? : Bool
       @unsettled = false
+      return false if @flushed_control_epoch < @control_epoch
       return false unless @queued_datagrams.empty?
       return true unless connection = connection?
+      return false if @acked_control_epoch < @control_epoch && connection.stats.bytes_in_flight > 0
       @streams.each_value do |stream|
         return false if stream.undelivered? { |losses| end_delivered?(connection, stream, losses) }
       end
@@ -245,6 +261,7 @@ module QUIC
       return if @close_reason
       @close_reason = reason
       @close_info = info
+      @closed_cancel.close
       @scheduler.clear
       @streams.each_value(&.disconnect)
       @streams.clear

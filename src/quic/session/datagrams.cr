@@ -1,6 +1,8 @@
 module QUIC
   class Session
-    @received_datagrams = Deque(Bytes).new
+    private record IncomingDatagram, data : Bytes, early : Bool
+
+    @received_datagrams = Deque(IncomingDatagram).new
     @datagram_receivers = Waiters.new
     @dropped_datagrams = 0_u64
     @queued_datagrams = Deque(Bytes).new
@@ -58,6 +60,19 @@ module QUIC
     #
     # Raises `IO::TimeoutError` if nothing arrives within *timeout*.
     def receive_datagram(timeout : Time::Span? = nil) : Bytes?
+      take_datagram(timeout).try(&.data)
+    end
+
+    # Like `#receive_datagram`, but yields the payload and whether it arrived as
+    # replayable 0-RTT early data (see `Config#early_datagrams?`). Returns nil
+    # when the connection is over.
+    def receive_datagram(timeout : Time::Span? = nil, & : Bytes, Bool -> T) : T? forall T
+      if datagram = take_datagram(timeout)
+        yield datagram.data, datagram.early
+      end
+    end
+
+    private def take_datagram(timeout : Time::Span?) : IncomingDatagram?
       deadline = deadline(timeout)
       synchronize do
         while @verifying || @received_datagrams.empty?
@@ -69,17 +84,21 @@ module QUIC
     end
 
     # How many datagrams were received, but dropped because the application did
-    # not take them in time.
+    # not take them in time (or because 0-RTT datagrams are disabled).
     def dropped_datagrams : UInt64
       synchronize { @dropped_datagrams }
     end
 
-    private def store_datagram(data : Bytes) : Nil
+    private def store_datagram(data : Bytes, early : Bool) : Nil
+      if early && !@config.early_datagrams?
+        @dropped_datagrams += 1
+        return
+      end
       if @received_datagrams.size >= @config.datagram_receive_queue
         @received_datagrams.shift
         @dropped_datagrams += 1
       end
-      @received_datagrams.push(data.dup)
+      @received_datagrams.push(IncomingDatagram.new(data.dup, early))
       @datagram_receivers.wake
       @arrival_waiters.wake
     end

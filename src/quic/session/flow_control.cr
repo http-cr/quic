@@ -132,7 +132,7 @@ module QUIC
 
     # :nodoc:
     def give_back(size : Int64) : Nil
-      @account.give_back(size)
+      @budget_wake_pending = true if @account.give_back(size, defer_wake: @in_ngtcp2)
       feed_writers
     end
 

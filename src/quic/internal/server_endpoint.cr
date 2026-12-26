@@ -144,6 +144,11 @@ module QUIC
         session_finished(session)
         return other.deliver(data.dup, link, remote)
       end
+      unless @mutex.synchronize { @accepting }
+        session_closed(session)
+        session_finished(session)
+        return refuse(link, header, remote, :connection_refused)
+      end
       session.deliver(data.dup, link, remote)
       session.start
     end

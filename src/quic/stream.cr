@@ -258,6 +258,15 @@ module QUIC
       @session.synchronize { wait_readable ? @incoming.first : Bytes.empty }
     end
 
+    # Whether it is already known without waiting that the peer has ended the
+    # stream cleanly and no unread bytes remain.
+    def eof_now? : Bool
+      @session.synchronize do
+        return false if !@incoming.empty? || @closed || @reset_code
+        @read_state.received? || (@read_state.done? && @end_received)
+      end
+    end
+
     # Returns false at the end of the stream.
     private def wait_readable : Bool
       raise IO::Error.new("Stream cannot be read") unless readable?
@@ -334,13 +343,18 @@ module QUIC
       raise IO::Error.new("Stream cannot be written") unless writable?
       return 0 if slice.empty?
       size = @session.synchronize do
-        chosen = yield wait_writable(slice.size)
-        if chosen > 0
-          @outgoing.push(slice[0, chosen])
-          @written += chosen
-          @session.schedule(self)
+        room = wait_writable(slice.size)
+        begin
+          chosen = yield room
+          if chosen > 0
+            @outgoing.push(slice[0, chosen])
+            @written += chosen
+            @session.schedule(self)
+          end
+          chosen
+        ensure
+          give_back_memory
         end
-        chosen
       end
       @session.wake if size > 0
       size
@@ -504,7 +518,10 @@ module QUIC
     private def complete_reset : Nil
       forget_writing
       return unless @attached
-      @session.connection?.try(&.shutdown_stream_write(@id, @own_reset_code, reliable_size: @reliable_size))
+      if connection = @session.connection?
+        connection.shutdown_stream_write(@id, @own_reset_code, reliable_size: @reliable_size)
+        @session.note_control_frame
+      end
     end
 
     # Asks the peer to stop sending (STOP_SENDING), and forgets data that was not
@@ -532,7 +549,10 @@ module QUIC
     private def abandon_reading(code : UInt64) : Nil
       return if @read_state.done?
       if @read_state.open? && @attached
-        @session.connection?.try(&.shutdown_stream_read(@id, code))
+        if connection = @session.connection?
+          connection.shutdown_stream_read(@id, code)
+          @session.note_control_frame
+        end
       end
       drop_incoming
       finish_reading
@@ -587,8 +607,9 @@ module QUIC
     # :nodoc:
     #
     # Returns whether the session has something to send because of this.
-    def accept : Bool
+    def accept(*, hold : Bool = false) : Bool
       @accepted = true
+      @held = true if hold && !@closed
       return_credit
     end
 
