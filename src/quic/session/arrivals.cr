@@ -27,7 +27,8 @@ module QUIC
     # * a stream given to `#watch` that has data, ended, or was reset. This is so until
     #   the data is read, and for a stream that is over, until `#unwatch` or
     #   `Stream#close` is called.
-    # * a datagram, like `#receive_datagram`, or
+    # * a datagram, like `#receive_datagram` (note: this returns bare `Bytes`
+    #   without the 0-RTT flag even when `Config#early_datagrams?` is true), or
     # * nil when the connection is over, and everything that arrived before was
     #   returned.
     #

@@ -68,12 +68,9 @@ module QUIC
 
       timeout = nil
       busy = false
-      flushed_control_epoch : UInt64? = nil
       @endpoint.batches.use do |batch|
         synchronize do
-          epoch = @control_epoch
           attempt { |connection| busy = send(connection, batch) }
-          flushed_control_epoch = epoch if !busy && epoch > @flushed_control_epoch
           if @close_reason
             attempt_close(batch)
           else
@@ -84,23 +81,36 @@ module QUIC
         report_events
         batch.each { |packet, path| @endpoint.transmit(packet, path) }
       end
-      if epoch = flushed_control_epoch
-        mark_control_flushed(epoch)
-      end
 
       return if synchronize { @terminated }
       # Other fibers get their turn, no matter how fast packets come and go.
       busy || !@inbox.empty? ? Fiber.yield : @wakeup.wait(timeout)
     end
 
-    private def mark_control_flushed(epoch : UInt64) : Nil
-      synchronize do
-        @flushed_control_epoch = Math.max(@flushed_control_epoch, epoch)
-        if (connection = connection?) && connection.stats.bytes_in_flight == 0
-          @acked_control_epoch = Math.max(@acked_control_epoch, @flushed_control_epoch)
-        end
-        @changes.wake if @draining > 0 && delivered?
+    # Called after an attempt to send, which had begun when *epoch* was current
+    # and *before* bytes were in flight.
+    private def track_control(connection, epoch, before, more) : Nil
+      return if @acked_control_epoch == @control_epoch
+      stats = connection.stats
+      now = Ngtcp2.timestamp
+      # Something was lost: maybe a control frame, that is sent again.
+      if @flushed_control_epoch > @acked_control_epoch && stats.packets_lost != @control_losses
+        @flushed_control_epoch = @acked_control_epoch
+        @control_losses = stats.packets_lost
       end
+      if @flushed_control_epoch < epoch && !more && control_flushed?(connection, stats, before, now)
+        @flushed_control_epoch = epoch
+        @control_losses = stats.packets_lost
+        @control_sent_at = now
+      end
+      return unless @flushed_control_epoch > @acked_control_epoch && stats.bytes_in_flight == 0
+      @acked_control_epoch = @flushed_control_epoch
+      @pending_controls.clear if @acked_control_epoch == @control_epoch
+    end
+
+    private def control_flushed?(connection, stats, before, now) : Bool
+      wrote = stats.bytes_in_flight > before && stats.bytes_in_flight < stats.congestion_window
+      wrote || (stats.bytes_in_flight == 0 && now >= settled_at(connection))
     end
 
     # Runs the block unless the session is over, and ends it if the block fails.
@@ -155,10 +165,6 @@ module QUIC
         @path = connection.path
         @path_changed = false
       end
-      if @acked_control_epoch < @flushed_control_epoch && connection.stats.bytes_in_flight == 0
-        @acked_control_epoch = @flushed_control_epoch
-        @changes.wake if @draining > 0 && delivered?
-      end
     ensure
       @packets.clear
     end
@@ -201,6 +207,7 @@ module QUIC
       end
       return if cancelled
       synchronize do
+        next if @close_reason
         if accepted
           @verifying = false
           establish
@@ -208,7 +215,8 @@ module QUIC
           @datagram_receivers.wake
           @arrival_waiters.wake
         elsif timed_out
-          end_session(CloseReason.new(:handshake_timeout))
+          info = Ngtcp2::CloseInfo.transport(Ngtcp2::TransportErrorCode::InternalError, "handshake timed out")
+          end_session(CloseReason.new(:handshake_timeout, info), info)
         else
           # From here on, the same as if OpenSSL did not accept it.
           alert = 42_u8 # bad_certificate
@@ -220,6 +228,8 @@ module QUIC
     # Writes packets until there is nothing left to send, or nothing may be sent
     # for now. Returns whether there is more to do right away.
     private def send(connection, batch) : Bool
+      epoch = @control_epoch
+      before = connection.stats.bytes_in_flight
       extend_window(connection)
       feed_writers
       now = Ngtcp2.timestamp
@@ -243,6 +253,7 @@ module QUIC
       connection.update_packet_tx_time(now)
       @sent_at = now if size > 0
       @quiet = !more
+      track_control(connection, epoch, before, more)
       more
     ensure
       @changes.wake if @draining > 0 && delivered?

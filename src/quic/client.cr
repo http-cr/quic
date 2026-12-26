@@ -28,8 +28,10 @@ module QUIC
   # })
   # ```
   #
-  # It is called on a fiber of the session, before `#connect` returns and before
-  # anything is sent that depends on it, and may take its time.
+  # It is called on a fiber of its own, before `#connect` returns and before
+  # anything is sent that depends on it. The handshake fails if it does not return
+  # within `Config#handshake_timeout`; verifiers that do blocking I/O should set
+  # their own timeout so timed-out calls do not keep a fiber running.
   #
   # Create one client and use it for all connections: it remembers what servers
   # sent to make the next handshake cheaper.

@@ -294,7 +294,10 @@ end
 
 `Stream#early_data?` tells the server which streams could be such a replay. OpenSSL
 accepts each ticket only once per process, but several servers with the same ticket
-keys, or one that was restarted, cannot know.
+keys, or one that was restarted, cannot know. Early datagrams are dropped by default
+even when `Config#early_data?` is true; enable `Config#early_datagrams=` only if you
+inspect the early flag via the block overload of `Session#receive_datagram` or if
+replayed datagrams are harmless.
 
 ### Configuration
 

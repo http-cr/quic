@@ -14,6 +14,7 @@ module QUIC
     # To handle all streams, use `#each_stream` or `#handle_streams` instead of a loop: a
     # variable that is assigned in a loop is the same one every time, so if a fiber
     # started there uses it, it may get the stream of a later round.
+    #
     # If *hold* is true, the stream is held atomically as it is accepted (see
     # `Stream#hold`), so even a stream that was already reset counts against the
     # peer's limit until `Stream#release` or `Stream#close`.

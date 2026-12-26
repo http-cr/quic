@@ -97,9 +97,11 @@ module QUIC
     # How much it has.
     @acknowledged = 0_i64
 
-    # How much the peer has sent, and how much of it does not wait any more.
+    # How much the peer has sent, how much of it does not wait any more, and how
+    # much was actually returned by `#read`.
     @arrived = 0_i64
     @taken = 0_i64
+    @read_offset = 0_i64
     @meter : Meter?
 
     @closed = false
@@ -287,6 +289,7 @@ module QUIC
     # Accounts for *size* bytes that were read. Returns whether the session has
     # something to send because of this.
     private def consumed(size : Int32) : Bool
+      @read_offset += size
       take(size)
       released = @incoming.empty? && @read_state.received? && finish_reading
       @credit += size
@@ -415,6 +418,12 @@ module QUIC
       @session.synchronize { @taken }
     end
 
+    # How many bytes `#read` has returned to the application so far, excluding
+    # bytes discarded by `#stop_sending` or lost before a reset.
+    def read_offset : Int64
+      @session.synchronize { @read_offset }
+    end
+
     private def check_connection : Nil
       raise EarlyDataRejected.new if @rejected
       @session.check_open
@@ -520,7 +529,7 @@ module QUIC
       return unless @attached
       if connection = @session.connection?
         connection.shutdown_stream_write(@id, @own_reset_code, reliable_size: @reliable_size)
-        @session.note_control_frame
+        @session.note_reset(@id)
       end
     end
 
@@ -551,11 +560,11 @@ module QUIC
       if @read_state.open? && @attached
         if connection = @session.connection?
           connection.shutdown_stream_read(@id, code)
-          @session.note_control_frame
+          @session.note_stop(@id)
         end
       end
       drop_incoming
-      finish_reading
+      finish_reading(abandoned: true)
     end
 
     private def drop_incoming : Nil
@@ -566,8 +575,8 @@ module QUIC
     end
 
     # Returns whether the session has something to send because of this.
-    private def finish_reading : Bool
-      @end_received = true if @read_state.received?
+    private def finish_reading(*, abandoned : Bool = false) : Bool
+      @end_received = true if @read_state.received? && !abandoned
       @read_state = ReadState::Done
       @session.return_growth(@window - @session.config.stream_window)
       return_credit
@@ -642,6 +651,7 @@ module QUIC
     # :nodoc:
     def receive_reset(code : UInt64, final_size : UInt64) : Nil
       arrive(final_size)
+      @session.clear_stop(@id)
       return unless @read_state.open?
       @reset_code = code
       # The peer may have promised that what arrived so far can be read.
@@ -777,6 +787,7 @@ module QUIC
     def detach(*, received : UInt64? = nil, rejected : Bool = false) : Nil
       arrive(received) if received
       @session.unschedule(self)
+      @session.clear_controls(@id)
       @attached = false
       @rejected = rejected
       @over = !rejected

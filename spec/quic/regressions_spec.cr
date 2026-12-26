@@ -1,5 +1,15 @@
 require "../spec_helper"
 
+private def adopt_udp_socket(fd : Int32) : QUIC::UDPSocket
+  QUIC::UDPSocket.adopt_for_spec(fd)
+end
+
+class QUIC::UDPSocket
+  def self.adopt_for_spec(fd : Int32) : self
+    new(LibC.fcntl(fd, F_DUPFD_CLOEXEC, 0), Socket::Family::UNIX, true)
+  end
+end
+
 describe "QUIC review regressions" do
   it "bounds concurrent handlers in handle_streams against rapid resets" do
     config = QUIC::Config.new
@@ -197,15 +207,134 @@ describe "QUIC review regressions" do
     end
   end
 
-  it "bounds a slow certificate verifier by handshake_timeout" do
-    with_server(ECHO) do |port|
+  it "bounds a slow certificate verifier by handshake_timeout and notifies the peer" do
+    server = QUIC::Server.new(Fixtures.server_context)
+    server.handle("spec", &ECHO)
+    address = server.bind("127.0.0.1", 0)
+    spawn { server.listen }
+    release_verifier = Channel(Nil).new
+    begin
       config = QUIC::Config.new
       config.handshake_timeout = 200.milliseconds
       client = QUIC::Client.new(alpn: {"spec"}, tls: Fixtures.client_context, config: config,
-        verify_certificate: ->(_cert : QUIC::Certificate) { sleep 5.seconds; true })
+        verify_certificate: ->(_cert : QUIC::Certificate) { release_verifier.receive?; true })
       started = Time.instant
-      expect_raises(QUIC::ConnectionError) { client.connect("127.0.0.1", port) }
+      expect_raises(QUIC::ConnectionError) { client.connect("127.0.0.1", address.port) }
       (Time.instant - started).should be < 2.seconds
+      # Server receives the transport CONNECTION_CLOSE and drops the session.
+      eventually { server.sessions.empty? }
+    ensure
+      release_verifier.close
+      server.close
+    end
+  end
+
+  it "drains stream resets promptly even under steady datagram traffic" do
+    with_sessions do |client, server|
+      stop = Atomic(Bool).new(false)
+      done = Channel(Nil).new(1)
+      spawn do
+        payload = Bytes.new(200, 1_u8)
+        until stop.get
+          client.send_datagram?(payload)
+          sleep 2.milliseconds
+        end
+        done.send(nil)
+      end
+      begin
+        stream = client.open_stream
+        stream << "hello"
+        stream.reset(7)
+        stream.close
+        started = Time.instant
+        client.drain(2.seconds).should be_true
+        (Time.instant - started).should be < 1.second
+        # Ensure server observed the reset on the stream.
+        remote = server.accept_stream(LIMIT).should_not be_nil
+        remote.read_timeout = LIMIT
+        expect_raises(QUIC::StreamReset) { remote.gets_to_end }.code.should eq 7
+        remote.close
+      ensure
+        stop.set(true)
+        done.receive
+      end
+    end
+  end
+
+  it "wakes all concurrent writers on UDPSocket#transmit after EAGAIN" do
+    reader, writer = UNIXSocket.pair(Socket::Type::STREAM)
+    begin
+      Socket.set_blocking(reader.fd, false)
+      Socket.set_blocking(writer.fd, false)
+      udp = adopt_udp_socket(writer.fd)
+      path = Ngtcp2::Path.new(Socket::IPAddress.new("127.0.0.1", 1), Socket::IPAddress.new("127.0.0.1", 2))
+      chunk = Bytes.new(1024, 0xaa_u8)
+      # Fill the socket send buffer until EAGAIN.
+      loop do
+        break if LibC.send(writer.fd, chunk, chunk.size, 0) < 0
+      end
+
+      finished = Atomic(Int32).new(0)
+      done = Channel(Errno).new(8)
+      8.times do
+        spawn do
+          err = udp.transmit(chunk, path)
+          finished.add(1)
+          done.send(err)
+        end
+      end
+      sleep 20.milliseconds
+
+      drain_buf = Bytes.new(4096)
+      spawn do
+        until finished.get == 8
+          if LibC.recv(reader.fd, drain_buf, drain_buf.size, 0) < 0
+            sleep 5.milliseconds
+          end
+        end
+      end
+
+      8.times do
+        receive(done).should eq Errno::NONE
+      end
+      udp.close
+    ensure
+      reader.close unless reader.closed?
+      writer.close unless writer.closed?
+    end
+  end
+
+  it "does not report eof_now? or clean EOF after stop_sending discards unread data" do
+    with_sessions do |client, server|
+      local, remote = stream_pair(client, server)
+      local << "unread payload"
+      local.close_write
+      client.drain(LIMIT).should be_true
+      eventually { server.synchronize { !remote.@incoming.empty? && remote.@read_state.received? } }
+      remote.eof_now?.should be_false
+      remote.stop_sending(9)
+      remote.eof_now?.should be_false
+      expect_raises(IO::Error, "Reading was stopped") { remote.read(Bytes.new(16)) }
+      local.close
+      remote.close
+    end
+  end
+
+  it "reports clean eof_now?, tracks read_offset, and counts dropped_packets" do
+    with_sessions do |client, server|
+      local, remote = stream_pair(client, server)
+      before = remote.read_offset
+      local << "hello"
+      local.close_write
+      client.drain(LIMIT).should be_true
+      buf = Bytes.new(5)
+      remote.read_fully(buf)
+      (remote.read_offset - before).should eq 5
+      eventually { remote.eof_now? }
+      remote.read(Bytes.new(16)).should eq 0
+      local.close
+      remote.close
+      client.dropped_packets.should eq 0
     end
   end
 end

@@ -103,33 +103,37 @@ module QUIC
 
     # Sends one datagram. Returns the error, if any.
     def transmit(data : Bytes, path : Ngtcp2::Path) : Errno
+      error = @fd_lock.reference { try_send(data, path) }
+      return error unless error.eagain?
       waits = 0
-      @fd_lock.reference do
+      @fd_lock.write do
         loop do
-          sent =
-            if @connected
-              LibC.send(fd, data, data.size, 0)
-            else
-              remote = path.to_unsafe.value.remote
-              LibC.sendto(fd, data, data.size, 0, remote.addr, remote.addrlen)
-            end
-          return Errno::NONE if sent >= 0
-          case error = Errno.value
-          when .eagain?
-            Crystal::EventLoop.current.wait_writable(self)
-            # See `#receive?`. The kernel has to send others before.
-            Fiber.yield if (waits += 1) > MAX_VAIN_WAITS
-          when .eintr?
-            next
-          else
-            return error
-          end
+          error = try_send(data, path)
+          return error unless error.eagain?
+          Crystal::EventLoop.current.wait_writable(self)
           return Errno::EBADF if closed?
+          # See `#receive?`. The kernel has to send others before.
+          Fiber.yield if (waits += 1) > MAX_VAIN_WAITS
         end
       end
     rescue IO::Error
       # Closed in the meantime.
       Errno::EBADF
+    end
+
+    private def try_send(data : Bytes, path : Ngtcp2::Path) : Errno
+      loop do
+        sent =
+          if @connected
+            LibC.send(fd, data, data.size, 0)
+          else
+            remote = path.to_unsafe.value.remote
+            LibC.sendto(fd, data, data.size, 0, remote.addr, remote.addrlen)
+          end
+        return Errno::NONE if sent >= 0
+        error = Errno.value
+        return error unless error.eintr?
+      end
     end
   end
 end

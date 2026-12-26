@@ -36,7 +36,7 @@ module QUIC
 
     # Waits until the peer has acknowledged everything that was written to the
     # streams so far, including their ends if they are closed, until pending
-    # RESET_STREAM and STOP_SENDING frames have been transmitted, and until
+    # RESET_STREAM and STOP_SENDING frames have been acknowledged, and until
     # queued datagrams are sent. Returns false if it has not after *timeout*, or
     # if the connection is over. `Stream#wait_closed` does this for a single
     # stream.
@@ -71,23 +71,63 @@ module QUIC
     @unsettled = false
     # Incremented when a RESET_STREAM or STOP_SENDING frame is queued in ngtcp2;
     # `@flushed_control_epoch` catches up once the driver transmits the packet,
-    # and `@acked_control_epoch` once it is acknowledged.
+    # and `@acked_control_epoch` once it is acknowledged (or all tracked streams
+    # finish).
     @control_epoch = 0_u64
     @flushed_control_epoch = 0_u64
     @acked_control_epoch = 0_u64
+    @control_losses = 0_u64
+    @control_sent_at = 0_u64
+    @pending_controls = {} of Int64 => UInt8
 
     # :nodoc:
-    def note_control_frame : Nil
+    def note_reset(id : Int64) : Nil
+      note_control_bit(id, 1_u8)
+    end
+
+    # :nodoc:
+    def note_stop(id : Int64) : Nil
+      note_control_bit(id, 2_u8)
+    end
+
+    # :nodoc:
+    def clear_stop(id : Int64) : Nil
+      return unless bits = @pending_controls[id]?
+      remaining = bits & ~2_u8
+      if remaining == 0
+        @pending_controls.delete(id)
+        finish_controls_if_empty
+      else
+        @pending_controls[id] = remaining
+      end
+    end
+
+    # :nodoc:
+    def clear_controls(id : Int64) : Nil
+      return unless @pending_controls.delete(id)
+      finish_controls_if_empty
+    end
+
+    private def note_control_bit(id : Int64, bit : UInt8) : Nil
+      @pending_controls[id] = (@pending_controls[id]? || 0_u8) | bit
       @control_epoch += 1
       @quiet = false
     end
 
+    private def finish_controls_if_empty : Nil
+      return unless @pending_controls.empty?
+      @flushed_control_epoch = @acked_control_epoch = @control_epoch
+      @changes.wake if @draining > 0 && delivered?
+    end
+
     private def delivered? : Bool
       @unsettled = false
-      return false if @flushed_control_epoch < @control_epoch
       return false unless @queued_datagrams.empty?
       return true unless connection = connection?
-      return false if @acked_control_epoch < @control_epoch && connection.stats.bytes_in_flight > 0
+      if @acked_control_epoch < @control_epoch
+        @unsettled = true
+        return false
+      end
       @streams.each_value do |stream|
         return false if stream.undelivered? { |losses| end_delivered?(connection, stream, losses) }
       end
@@ -113,7 +153,7 @@ module QUIC
     # before. Pacing spreads a full congestion window over a round trip, and does not
     # hold back a packet for longer.
     private def settled_at(connection) : UInt64
-      @sent_at + (connection.pto * 3).total_nanoseconds.to_u64
+      Math.max(@sent_at, @control_sent_at) + (connection.pto * 3).total_nanoseconds.to_u64
     end
 
     # Whether the connection is over.

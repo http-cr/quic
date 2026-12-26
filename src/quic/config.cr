@@ -134,9 +134,9 @@ module QUIC
 
     # For servers: whether to deliver datagrams received before the handshake is
     # complete (0-RTT). Off by default even when `#early_data?` is true, because
-    # `Session#receive_datagram` returns bare `Bytes` without marking replays;
-    # enable this only when using the block overload of `Session#receive_datagram`
-    # or when replayed datagrams are harmless.
+    # `Session#receive_datagram` and `Session#next_arrival` return bare `Bytes`
+    # without marking replays; enable this only when using the block overload of
+    # `Session#receive_datagram` or when replayed datagrams are harmless.
     property? early_datagrams : Bool = false
 
     # Whether the peer may reset streams so that a part of them arrives nevertheless, see
