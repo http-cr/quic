@@ -141,7 +141,8 @@ module QUIC
     end
 
     private def create_endpoint : ServerEndpoint
-      tls = Ngtcp2::ServerTLS.new(@context, alpn: @handlers.keys, early_data: config.early_data?, hosts: @hosts)
+      tls = Ngtcp2::ServerTLS.new(@context, alpn: @handlers.keys, early_data: config.early_data?, hosts: @hosts,
+        early_data_context: config.early_data_context)
       handlers = @handlers
       ServerEndpoint.new(config, tls) { |session| handlers[session.alpn].call(session) }
     end

@@ -154,6 +154,12 @@ module QUIC
       bidirectional? || local?
     end
 
+    # Whether the stream was opened to send early data, which the server rejected. It cannot
+    # be used any more, and raises `EarlyDataRejected`.
+    def rejected? : Bool
+      @session.synchronize { @rejected }
+    end
+
     # The code with which the peer reset its side of the stream, if it did.
     def reset_code : UInt64?
       @session.synchronize { @reset_code }

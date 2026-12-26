@@ -132,6 +132,12 @@ module QUIC
     # twice; `Stream#early_data?` tells.
     property? early_data : Bool = false
 
+    # For servers: what the application announced at the start of a connection, and
+    # clients rely on when they send early data in the next. If it is not the same any
+    # more, for example after a restart with the same ticket keys, sessions are not
+    # resumed, and early data is rejected.
+    property early_data_context : Bytes = Bytes.empty
+
     # For servers: keys for the tokens that the server hands out. Random by
     # default. Set it to one that stays the same over restarts, and all clients
     # of the previous process are told at once that their connections are gone,

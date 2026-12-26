@@ -362,16 +362,46 @@ describe QUIC::Client do
           expect_raises(QUIC::EarlyDataRejected) { stream.gets_to_end }
           expect_raises(QUIC::EarlyDataRejected) { stream.wait_closed(LIMIT) }
           expect_raises(QUIC::EarlyDataRejected) { other_stream << "y" }
+          {stream, other_stream}.all?(&.rejected?).should be_true
           session.wait_established(LIMIT)
           session.stream_count.should eq 0
           session.early_data_status.rejected?.should be_true
           # The new stream has the same ID.
-          ask(session, "x").should eq "x false"
+          session.open_stream do |again|
+            again.id.should eq stream.id
+            again.rejected?.should be_false
+            again << "x"
+            again.close_write
+            again.gets_to_end.should eq "x false"
+          end
           stream.close
           ask(session, "y").should eq "y false"
         end
         other.close
       end
+    end
+
+    it "is rejected after a restart if what the application announces has changed" do
+      context = Fixtures.server_context
+      client = Fixtures.client
+      port = 0
+      statuses = {"a", "b", "b"}.map do |announced|
+        config = early_config
+        config.early_data_context = announced.to_slice
+        # The same context, and so the same ticket keys.
+        server = QUIC::Server.new(context, config)
+        server.handle("spec", &EARLY)
+        port = server.bind("127.0.0.1", port).port
+        spawn { server.listen }
+        status = client.connect("127.0.0.1", port, early_data: true) do |session|
+          session.wait_established(LIMIT)
+          session.wait_session_ticket(LIMIT)
+          session.early_data_status
+        end
+        server.close
+        status
+      end
+      statuses.should eq({Ngtcp2::EarlyDataStatus::NotOffered, Ngtcp2::EarlyDataStatus::Rejected, Ngtcp2::EarlyDataStatus::Accepted})
     end
 
     it "is not sent if the server does not want it" do
