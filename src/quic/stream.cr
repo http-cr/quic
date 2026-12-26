@@ -21,7 +21,8 @@ module QUIC
   #
   # Reading raises
   #
-  # * `StreamReset` if the peer gave up. Data that was not read yet is lost.
+  # * `StreamReset` if the peer gave up. Data that was not read yet is lost, unless
+  #   `Config#reliable_resets?`.
   # * `ConnectionError` if the connection ended before the stream did. Data that
   #   was received can still be read before.
   #
@@ -88,6 +89,11 @@ module QUIC
     @end_alone_acknowledged = false
     @end_acknowledged = false
     @blocked = false
+    # How much the peer still gets after a reset, and the code of that.
+    @reliable_size = 0_i64
+    @own_reset_code = 0_u64
+    # How much it has.
+    @acknowledged = 0_i64
 
     @closed = false
     # Whether the stream ended in both directions, while the connection lasted.
@@ -117,8 +123,15 @@ module QUIC
       Open
       # The end was requested. There may be data left to send.
       Ending
+      # To be reset by this side when `@reliable_size` bytes were sent.
+      Resetting
       # Reset by either side.
       Reset
+
+      # Whether nothing more can be written, nor ended.
+      def given_up? : Bool
+        resetting? || reset?
+      end
     end
 
     # :nodoc:
@@ -290,7 +303,7 @@ module QUIC
         @stop_code.try { |code| raise StopSending.new(code) }
         raise IO::Error.new("Closed stream") if @closed || @write_state.ending?
         check_connection
-        raise IO::Error.new("Stream was reset") if @write_state.reset?
+        raise IO::Error.new("Stream was reset") if @write_state.given_up?
         room = room_for(size)
         return room if room > 0
         raise IO::TimeoutError.new("Write timed out") if timed_out
@@ -399,15 +412,43 @@ module QUIC
     # peer gets *code*, whose meaning depends on the application protocol. Does
     # not affect the other direction, and nothing at all if the peer has received
     # everything, or asked to stop.
-    def reset(code : Int) : Nil
+    #
+    # The first *reliable_size* bytes that were written still arrive, if the peer supports
+    # that (`Session#reliable_resets?`). If not, or if it asks to stop, there is no such
+    # promise. This lets the peer know what the stream was for:
+    #
+    # ```
+    # session = QUIC::Client.new(alpn: {"upload"}).connect("localhost", 4433)
+    # stream = session.open_stream(:unidirectional)
+    # stream << "file.txt\n" << "The beginning of the content"
+    # stream.reset(1, reliable_size: "file.txt\n".bytesize)
+    # ```
+    #
+    # Raises `ArgumentError` if less was written (`#bytes_written`). Does nothing if this
+    # side was reset before.
+    def reset(code : Int, *, reliable_size : Int = 0) : Nil
       code = Session.check_code(code)
       raise IO::Error.new("Stream cannot be written") unless writable?
       @session.synchronize do
-        return if @write_state.reset? || @end_acknowledged
-        discard_outgoing
-        @session.connection?.try(&.shutdown_stream_write(@id, code)) if @attached
+        raise ArgumentError.new("reliable_size out of range: #{reliable_size}") unless 0 <= reliable_size <= @written
+        return if @write_state.given_up? || @end_acknowledged
+        @own_reset_code = code
+        @reliable_size = reliable_size.to_i64 if @session.can_reset_reliably?
+        @write_state = WriteState::Resetting
+        # What was sent already is before that.
+        @outgoing.truncate(Math.max(@reliable_size - (@written - @outgoing.bytesize), 0_i64))
+        give_back_memory
+        @writers.wake
+        @outgoing.empty? ? complete_reset : @session.schedule(self)
       end
       @session.wake
+    end
+
+    # Resets the stream after everything was sent that the peer shall have.
+    private def complete_reset : Nil
+      discard_outgoing
+      return unless @attached
+      @session.connection?.try(&.shutdown_stream_write(@id, @own_reset_code, reliable_size: @reliable_size))
     end
 
     # Asks the peer to stop sending (STOP_SENDING), and forgets data that was not
@@ -511,8 +552,13 @@ module QUIC
     def receive_reset(code : UInt64) : Nil
       return unless @read_state.open?
       @reset_code = code
-      drop_incoming
-      finish_reading
+      # The peer may have promised that what arrived so far can be read.
+      if @incoming.empty? || !@session.config.reliable_resets?
+        drop_incoming
+        finish_reading
+      else
+        @read_state = ReadState::Received
+      end
       wake_all
     end
 
@@ -530,6 +576,7 @@ module QUIC
     # :nodoc:
     def receive_stop(code : UInt64) : Nil
       return if @write_state.reset? || @end_acknowledged
+      @reliable_size = 0_i64
       @stop_code = code
       discard_outgoing
       wake_all
@@ -565,6 +612,7 @@ module QUIC
       add_in_flight(size.to_i64)
       # Not for every packet, but early enough to always have something to send.
       @writers.wake if @outgoing.bytesize <= @session.config.send_buffer_size // 2
+      return complete_reset if @write_state.resetting? && @outgoing.empty?
       return unless fin
       @end_sent = true
       @end_sent_alone = size == 0
@@ -600,6 +648,7 @@ module QUIC
     # The peer has *size* more bytes, which end at *offset*. If there are none, it
     # has the end, but maybe not yet everything before it.
     def acknowledge(offset : UInt64, size : UInt64) : Nil
+      @acknowledged = offset.to_i64
       add_in_flight(-size.to_i64)
       give_back_memory
       # Nobody else tells writers that have to make do with what is guaranteed.
@@ -620,7 +669,8 @@ module QUIC
     # only this is in doubt, the block decides whether the end was delivered. It gets
     # the number of packets of the stream that were lost before the end was sent.
     def undelivered?(& : UInt64 -> Bool) : Bool
-      return false if @write_state.reset? || !@attached
+      return false unless @attached
+      return @acknowledged < @reliable_size if @write_state.given_up?
       return true if unacknowledged > 0
       return false if !@write_state.ending? || @end_acknowledged
       !@end_sent || !yield(@losses_before_end)

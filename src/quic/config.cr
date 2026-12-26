@@ -132,6 +132,20 @@ module QUIC
     # twice; `Stream#early_data?` tells.
     property? early_data : Bool = false
 
+    # Whether the peer may reset streams so that a part of them arrives nevertheless, see
+    # *reliable_size* of `Stream#reset`. This is a
+    # [draft](https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-11).
+    # What arrived of any stream before it was reset can be read then, before `Stream#read`
+    # raises.
+    #
+    # Stays false if the ngtcp2 in use does not know this; see `Ngtcp2.reset_stream_at?`.
+    getter? reliable_resets : Bool = false
+
+    def reliable_resets=(value : Bool)
+      @reliable_resets = value && Ngtcp2.reset_stream_at?
+      value
+    end
+
     # For servers: what the application announced at the start of a connection, and
     # clients rely on when they send early data in the next. If it is not the same any
     # more, for example after a restart with the same ticket keys, sessions are not
@@ -192,6 +206,7 @@ module QUIC
       params.max_udp_payload_size = receive_size
       params.active_connection_id_limit = 8
       params.max_datagram_frame_size = datagrams? ? 65_535 : 0
+      params.reset_stream_at = reliable_resets?
       params
     end
   end

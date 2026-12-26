@@ -106,6 +106,12 @@ module QUIC
       synchronize { @peer_transport_params }
     end
 
+    # Whether the peer supports a *reliable_size* in `Stream#reset`. False until the
+    # handshake is complete.
+    def reliable_resets? : Bool
+      synchronize { can_reset_reliably? }
+    end
+
     # The QUIC version, for example `Ngtcp2::QUIC_V1`. Nil until the handshake is
     # complete.
     def version : UInt32?
@@ -184,6 +190,11 @@ module QUIC
       remaining = deadline - Time.instant
       return false unless remaining.positive?
       waiters.wait(@mutex, remaining, cancel) || (cancel.try(&.closed?) ? raise Cancelled.new : false)
+    end
+
+    # :nodoc:
+    def can_reset_reliably? : Bool
+      @peer_transport_params.try(&.reset_stream_at?) || false
     end
 
     # :nodoc:

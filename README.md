@@ -26,7 +26,7 @@ dependencies:
 
 Requires Crystal 1.22.1 or later, Linux or macOS. `shards install` uses the system's
 OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
-needs a C compiler, CMake and Perl. See the
+needs a C compiler, CMake, patch and Perl. See the
 [ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
 
 ## Usage
@@ -154,6 +154,26 @@ def answer(stream : QUIC::Stream, work : Channel(String), cancel : Channel(Nil))
   end
 end
 ```
+
+If a stream is reset right after it was opened, the peer may never learn what it was for.
+A [draft](https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-11)
+solves this. When both sides have it enabled, `#reset` can promise that the beginning
+arrives:
+
+```crystal
+config = QUIC::Config.new
+config.reliable_resets = true
+```
+
+```crystal
+def give_up(stream : QUIC::Stream, header : String) : Nil
+  stream.reset(1, reliable_size: header.bytesize)
+end
+```
+
+Released versions of ngtcp2 cannot do this, but the one that `shards install` builds can.
+If your system has an ngtcp2, run `NGTCP2_BUNDLED=1 shards install`. `Config#reliable_resets?`
+stays false otherwise, and `Session#reliable_resets?` tells whether the peer takes part.
 
 ### Datagrams
 
@@ -337,9 +357,11 @@ while a single connection does not get faster:
 Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
 
-On x86-64 Linux, the garbage collector of Crystal 1.22 can get stuck when a program that
-has had thousands of fibers at once allocates several megabytes in one piece. This has
-nothing to do with QUIC, but servers have many fibers. Two things help:
+The garbage collector of Crystal 1.22 can get stuck when a program that has had thousands
+of fibers at once allocates about 8 to 16 megabytes in one piece: it looks for a place
+forever ([bdwgc#691](https://github.com/bdwgc/bdwgc/issues/691)). This has nothing to do
+with QUIC, but servers have many fibers. It happens most often on x86-64 Linux. Two things
+help:
 
 * Read and write large bodies in parts, for example with `IO.copy`, instead of
   `gets_to_end`.

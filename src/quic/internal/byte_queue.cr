@@ -67,6 +67,23 @@ module QUIC
       end
     end
 
+    # Forgets all but the first *size* bytes.
+    def truncate(size : Int64) : Nil
+      return if size >= @bytesize
+      excess = @bytesize - size
+      @bytesize = size
+      while excess > 0
+        chunk = @chunks.pop
+        if chunk.size > excess
+          @chunks.push(chunk[0, chunk.size - excess])
+          break
+        end
+        excess -= chunk.size
+      end
+      # It does not follow the last chunk any more.
+      @spare = Bytes.empty
+    end
+
     # Moves as many bytes as there are and fit into *slice*, and returns their
     # number.
     def read(slice : Bytes) : Int32

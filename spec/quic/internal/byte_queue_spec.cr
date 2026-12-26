@@ -42,6 +42,25 @@ describe QUIC::ByteQueue do
     queue.first.should eq Bytes[1, 2]
   end
 
+  it "forgets the end" do
+    queue = QUIC::ByteQueue.new
+    queue.push(Bytes.new(QUIC::ByteQueue::MAX_CHUNK, 1_u8))
+    chunk = queue.first
+    queue.push(Bytes.new(QUIC::ByteQueue::MAX_CHUNK, 2_u8))
+    queue.truncate(1_000_000_i64)
+    queue.bytesize.should eq 2 * QUIC::ByteQueue::MAX_CHUNK
+    queue.truncate(3_i64)
+    queue.bytesize.should eq 3
+    queue.push(Bytes[4, 5])
+    result = Bytes.new(10)
+    result[0, queue.read(result)].should eq Bytes[1, 1, 1, 4, 5]
+    chunk[3].should eq 1
+    queue.push(Bytes[6])
+    queue.truncate(0_i64)
+    queue.empty?.should be_true
+    queue.first.should be_empty
+  end
+
   it "can be cleared" do
     queue = QUIC::ByteQueue.new
     queue.push(Bytes[1, 2])

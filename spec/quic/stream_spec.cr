@@ -10,6 +10,12 @@ private def limited_config(stream_window = 262_144, connection_window = 524_288,
   config
 end
 
+private def reliable_config : QUIC::Config
+  config = QUIC::Config.new
+  config.reliable_resets = true
+  config
+end
+
 describe QUIC::Stream do
   describe "as an IO" do
     it "blocks until there is data, and returns 0 only at the end" do
@@ -214,6 +220,125 @@ describe QUIC::Stream do
         stream = client.open_stream
         expect_raises(ArgumentError) { stream.reset(-1) }
         expect_raises(ArgumentError) { stream.stop_sending(1_u64 << 62) }
+      end
+    end
+  end
+
+  describe "reliable resets" do
+    it "are only possible if the peer has asked for them" do
+      with_sessions do |client, server|
+        client.reliable_resets?.should be_false
+        local, remote = stream_pair(client, server)
+        # Does no harm.
+        local.reset(7, reliable_size: 1)
+        expect_raises(QUIC::StreamReset) { remote.read_byte }
+      end
+    end
+
+    it "check what they promise" do
+      with_sessions do |client, server|
+        local, _ = stream_pair(client, server)
+        expect_raises(ArgumentError, "reliable_size out of range: 2") { local.reset(0, reliable_size: 2) }
+        expect_raises(ArgumentError) { local.reset(0, reliable_size: -1) }
+        local << "still open"
+      end
+    end
+
+    if Ngtcp2.reset_stream_at?
+      it "deliver the beginning of a stream that nobody knew of" do
+        with_sessions(reliable_config, reliable_config) do |client, server|
+          {client, server}.each_permutation do |(from, to)|
+            from.reliable_resets?.should be_true
+            10.times do |index|
+              local = from.open_stream(:unidirectional)
+              local << "header" << "x" * (index * 300)
+              local.reset(index, reliable_size: 6)
+              expect_raises(IO::Error, "Stream was reset") { local << "x" }
+              local.close
+
+              remote = to.accept_stream(LIMIT).should_not be_nil
+              remote.read_timeout = LIMIT
+              remote.read_string(6).should eq "header"
+              error = expect_raises(QUIC::StreamReset) { remote.gets_to_end }
+              error.code.should eq index
+              remote.close
+            end
+          end
+        end
+      end
+
+      it "wait until the peer lets them send that much" do
+        limited = reliable_config
+        limited.stream_window = limited.max_stream_window = 1000
+        with_sessions(reliable_config, limited) do |client, server|
+          local, remote = stream_pair(client, server)
+          data = random_bytes(5000)
+          local.write(data)
+          local.reset(9, reliable_size: 3001)
+          local.reset(10)
+          client.drain(50.milliseconds).should be_false
+          received = Bytes.new(3000)
+          remote.read_fully(received)
+          received.should eq data[0, 3000]
+          error = expect_raises(QUIC::StreamReset) { remote.gets_to_end }
+          error.code.should eq 9
+          client.drain(LIMIT).should be_true
+          eventually { client.buffered_bytes == 0 && server.buffered_bytes == 0 }
+        end
+      end
+
+      it "end when the peer does not want the rest either" do
+        limited = reliable_config
+        limited.stream_window = limited.max_stream_window = 1000
+        with_sessions(reliable_config, limited) do |client, server|
+          local, remote = stream_pair(client, server)
+          local.write(random_bytes(5000))
+          local.reset(9, reliable_size: 3000)
+          remote.stop_sending(3)
+          remote.close
+          eventually { local.stop_code == 3 }
+          client.drain(LIMIT).should be_true
+          local.close
+          eventually { client.stream_count == 0 && server.stream_count == 0 }
+        end
+      end
+
+      it "survive a bad network" do
+        results = Channel(String).new(100)
+        handler = ->(session : QUIC::Session) do
+          session.handle_streams do |stream|
+            header = stream.read_string(100)
+            code = begin
+              stream.gets_to_end
+              nil
+            rescue error : QUIC::StreamReset
+              error.code
+            end
+            results.send("#{header.to_i} #{code}")
+          end
+        end
+        with_server(handler, reliable_config) do |port|
+          Network.open(port) do |network|
+            client = Fixtures.client(config: reliable_config).connect("127.0.0.1", network.port)
+            network.loss = 0.2
+            network.reordering = 0.2
+            100.times do |index|
+              stream = client.open_stream(:unidirectional, timeout: LIMIT)
+              stream << index.to_s.rjust(100, '0') << "x" * 3000
+              stream.reset(index, reliable_size: 100)
+              stream.close
+            end
+            Array.new(100) { receive(results) }.sort_by!(&.to_i(strict: false)).should eq Array.new(100) { |index| "#{index} #{index}" }
+            network.loss = 0.0
+            client.close
+          end
+        end
+      end
+    else
+      it "are not available" do
+        config = QUIC::Config.new
+        config.reliable_resets = true
+        config.reliable_resets?.should be_false
       end
     end
   end
