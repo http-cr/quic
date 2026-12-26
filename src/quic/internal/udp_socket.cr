@@ -186,9 +186,10 @@ module QUIC
         received = @fd_lock.read do
           loop do
             count.times do |idx|
-              iovs[idx] = LibSocketExt::Iovec.new
-              iovs[idx].iov_base = buffers[idx].to_unsafe.as(Void*)
-              iovs[idx].iov_len = LibC::SizeT.new(buffers[idx].size)
+              iov = LibSocketExt::Iovec.new
+              iov.iov_base = buffers[idx].to_unsafe.as(Void*)
+              iov.iov_len = LibC::SizeT.new(buffers[idx].size)
+              iovs[idx] = iov
               hdr = LibC::Msghdr.new
               hdr.msg_name = (addrs.to_unsafe + idx).as(Void*)
               hdr.msg_namelen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
@@ -282,9 +283,10 @@ module QUIC
 
         count.times do |idx|
           data, path = packets[start + idx]
-          iovs[idx] = LibSocketExt::Iovec.new
-          iovs[idx].iov_base = data.to_unsafe.as(Void*)
-          iovs[idx].iov_len = LibC::SizeT.new(data.size)
+          iov = LibSocketExt::Iovec.new
+          iov.iov_base = data.to_unsafe.as(Void*)
+          iov.iov_len = LibC::SizeT.new(data.size)
+          iovs[idx] = iov
           hdr = LibC::Msghdr.new
           hdr.msg_iov = iovs.to_unsafe + idx
           hdr.msg_iovlen = typeof(hdr.msg_iovlen).new(1)
