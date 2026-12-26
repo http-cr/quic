@@ -31,9 +31,9 @@ module QUIC
         stream = @streams[id]?
         arrived(data.size, kept: stream.try(&.receive(data, fin, early)) || false)
       end
-      callbacks.on_stream_reset { |_, id, _, code| @streams[id]?.try(&.receive_reset(code)) }
+      callbacks.on_stream_reset { |_, id, final_size, code| @streams[id]?.try(&.receive_reset(code, final_size)) }
       callbacks.on_stop_sending { |_, id, code| @streams[id]?.try(&.receive_stop(code)) }
-      callbacks.on_stream_close { |_, id| @streams.delete(id).try(&.detach) }
+      callbacks.on_stream_close { |connection, id| @streams.delete(id).try(&.detach(received: connection.received_stream_bytes(id))) }
       callbacks.on_stream_data_acked { |_, id, offset, size| @streams[id]?.try(&.acknowledge(offset + size, size)) }
       callbacks.on_extend_max_stream_data { |_, id| @streams[id]?.try(&.blocked=(false)) }
       callbacks.on_extend_max_local_streams_bidi { |_, _| @openers.wake }

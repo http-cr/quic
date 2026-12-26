@@ -16,6 +16,16 @@ end
 private alias Outcome = Exception | QUIC::Stream | Bytes | UInt8 | QUIC::CloseReason | Bool | Nil
 
 describe QUIC::Session do
+  it "exports keying material" do
+    with_sessions do |client, server|
+      material = client.export_keying_material("EXPERIMENTAL-spec", "a".to_slice, size: 32)
+      server.export_keying_material("EXPERIMENTAL-spec", "a".to_slice, size: 32).should eq material
+      server.export_keying_material("EXPERIMENTAL-spec", "b".to_slice, size: 32).should_not eq material
+      client.close
+      expect_raises(QUIC::ConnectionError) { client.export_keying_material("EXPERIMENTAL-spec", size: 32) }
+    end
+  end
+
   describe "#accept_stream" do
     it "returns streams that were opened before anybody asked" do
       with_sessions do |client, server|

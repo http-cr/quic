@@ -191,6 +191,25 @@ end
 `Session#max_datagram_size` tells how large they can be, and is nil if the peer does
 not support them. When the application is too slow, the oldest are dropped.
 
+### Protocols on top
+
+A protocol with a flow control of its own, for groups of streams for example, can follow
+what arrives, what is read and what is dropped with a `QUIC::Stream::Meter`, which is given
+to `Stream#meter=`. `Stream#write_some` writes as much as there is room for.
+
+```crystal
+class Counter
+  include QUIC::Stream::Meter
+
+  def received(arrived : Int64, taken : Int64) : Nil
+    # The peer has sent `arrived` bytes on the stream, and `taken` of them were read.
+  end
+end
+```
+
+`Session#export_keying_material` derives secrets that both sides share from the TLS
+handshake (RFC 8446, section 7.5).
+
 ### Trusting servers
 
 The certificate must be for the name given to `Client#connect`, or its

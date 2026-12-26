@@ -142,6 +142,20 @@ module QUIC
       end
     end
 
+    # Derives *size* bytes of secret keying material for another purpose from the handshake
+    # (RFC 8446 section 7.5). Both sides get the same for the same arguments. *label* has to be
+    # registered, or begin with "EXPERIMENTAL".
+    #
+    # Raises `ConnectionError` if the connection is over, and `Error` if the handshake is not
+    # complete.
+    def export_keying_material(label : String, context : Bytes = Bytes.empty, *, size : Int32) : Bytes
+      synchronize do
+        connection.export_keying_material(label, context, size: size)
+      rescue error : Ngtcp2::InvalidStateError
+        raise Error.new("The handshake is not complete", cause: error)
+      end
+    end
+
     # Switches to new encryption keys. This happens by itself often enough, so
     # there is hardly a reason to call it. Raises `Error` if the last time was too
     # recent, or the peer has not used the keys of the last time yet.

@@ -16,6 +16,30 @@ private def reliable_config : QUIC::Config
   config
 end
 
+private class Meter
+  include QUIC::Stream::Meter
+
+  getter arrived = 0_i64
+  getter taken = 0_i64
+  getter discards = [] of {Int64, Int64}
+  getter? released = false
+
+  def received(@arrived : Int64, @taken : Int64) : Nil
+  end
+
+  def discarded(from : Int64, to : Int64) : Nil
+    discards << {from, to}
+  end
+
+  def released : Nil
+    @released = true
+  end
+
+  def state
+    {arrived, taken, released?}
+  end
+end
+
 describe QUIC::Stream do
   describe "as an IO" do
     it "blocks until there is data, and returns 0 only at the end" do
@@ -339,6 +363,82 @@ describe QUIC::Stream do
         config = QUIC::Config.new
         config.reliable_resets = true
         config.reliable_resets?.should be_false
+      end
+    end
+  end
+
+  describe "#write_some" do
+    it "takes what there is room for" do
+      config = QUIC::Config.new
+      config.send_buffer_size = 1000
+      with_sessions(config) do |client, _|
+        stream = client.open_stream
+        stream.write_some(Bytes.empty).should eq 0
+        stream.write_some(Bytes.new(5000)).should eq 1000
+        stream.bytes_written.should eq 1000
+        stream.check_writable
+        stream.close_write
+        expect_raises(IO::Error, "Closed stream") { stream.write_some(Bytes.new(1)) }
+        expect_raises(IO::Error, "Closed stream") { stream.check_writable }
+      end
+    end
+  end
+
+  describe "#meter=" do
+    it "tells what arrives, and what the application takes" do
+      with_sessions do |client, server|
+        local, remote = stream_pair(client, server)
+        meter = Meter.new
+        remote.meter = meter
+        meter.state.should eq({1, 1, false})
+        local << "0123456789"
+        eventually { meter.arrived == 11 }
+        remote.read_string(4)
+        meter.state.should eq({11, 5, false})
+        remote.bytes_read.should eq 5
+        local.close_write
+        remote.gets_to_end
+        meter.state.should eq({11, 11, false})
+        remote.close
+        eventually { meter.released? }
+      end
+    end
+
+    it "tells what will not be sent" do
+      config = QUIC::Config.new
+      config.stream_window = config.max_stream_window = 1000
+      with_sessions(QUIC::Config.new, config) do |client, server|
+        {true, false}.each do |by_peer|
+          local, remote = stream_pair(client, server)
+          meter = Meter.new
+          local.meter = meter
+          local.write(Bytes.new(5000))
+          eventually { client.buffered_bytes == 4001 }
+          by_peer ? remote.stop_sending(1) : local.reset(1)
+          eventually { meter.discards.size > 0 }
+          meter.discards.should eq [{5001, 1000}]
+          local.bytes_written.should eq 1000
+          remote.close
+          local.close
+        end
+      end
+    end
+
+    if Ngtcp2.reset_stream_at?
+      it "tells the size of streams that are not read to the end" do
+        with_sessions do |client, server|
+          {true, false}.each do |with_reset|
+            local, remote = stream_pair(client, server, QUIC::StreamKind::Unidirectional)
+            meter = Meter.new
+            remote.meter = meter
+            remote.stop_sending(1)
+            local << "x" * 1000 rescue nil
+            with_reset ? local.reset(0) : local.close
+            remote.close
+            eventually { meter.released? }
+            meter.state.should eq({local.bytes_written, local.bytes_written, true})
+          end
+        end
       end
     end
   end

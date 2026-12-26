@@ -1,3 +1,5 @@
+require "./stream/*"
+
 module QUIC
   # A stream of a `Session`: an ordered, reliable sequence of bytes in one or
   # both directions. From `Session#open_stream` and `Session#accept_stream`.
@@ -94,6 +96,11 @@ module QUIC
     @own_reset_code = 0_u64
     # How much it has.
     @acknowledged = 0_i64
+
+    # How much the peer has sent, and how much of it does not wait any more.
+    @arrived = 0_i64
+    @taken = 0_i64
+    @meter : Meter?
 
     @closed = false
     # Whether the stream ended in both directions, while the connection lasted.
@@ -221,6 +228,16 @@ module QUIC
       priority
     end
 
+    # Makes *meter* follow how much data goes through the stream. It gets the numbers so far
+    # at once.
+    def meter=(meter : Meter) : Meter
+      @session.synchronize do
+        @meter = meter
+        meter.received(@arrived, @taken)
+      end
+      meter
+    end
+
     # Waits for data, and reads as much as there is and fits into *slice*. Returns
     # 0 at the end of the stream.
     def read(slice : Bytes) : Int32
@@ -261,12 +278,26 @@ module QUIC
     # Accounts for *size* bytes that were read. Returns whether the session has
     # something to send because of this.
     private def consumed(size : Int32) : Bool
+      take(size)
       released = @incoming.empty? && @read_state.received? && finish_reading
       @credit += size
       # Smaller amounts are not worth a packet.
       extended = @credit > @window // 4 && @attached && @read_state.open?
       extend_window if extended
       @session.taken(size) || extended || released
+    end
+
+    private def take(size : Int) : Nil
+      @taken += size
+      @meter.try(&.received(@arrived, @taken))
+    end
+
+    # The peer has sent *total* bytes. Those that did not arrive never will.
+    private def arrive(total : UInt64) : Nil
+      missing = total.to_i64 - @arrived
+      return unless missing > 0
+      @arrived += missing
+      take(missing)
     end
 
     private def extend_window : Nil
@@ -284,15 +315,30 @@ module QUIC
     def write(slice : Bytes) : Nil
       raise IO::Error.new("Stream cannot be written") unless writable?
       until slice.empty?
-        @session.synchronize do
-          size = wait_writable(slice.size)
-          @outgoing.push(slice[0, size])
-          @written += size
-          slice += size
-          @session.schedule(self)
-        end
-        @session.wake
+        slice += write_some(slice)
       end
+    end
+
+    # Same as `#write`, but takes only as much of *slice* as there is room for, and waits
+    # only if there is none. Returns how much that was.
+    def write_some(slice : Bytes) : Int32
+      raise IO::Error.new("Stream cannot be written") unless writable?
+      return 0 if slice.empty?
+      size = @session.synchronize do
+        room = wait_writable(slice.size)
+        @outgoing.push(slice[0, room])
+        @written += room
+        @session.schedule(self)
+        room
+      end
+      @session.wake
+      size
+    end
+
+    # Raises what `#write` would raise now, without waiting for anything.
+    def check_writable : Nil
+      raise IO::Error.new("Stream cannot be written") unless writable?
+      @session.synchronize { check_write_state }
     end
 
     # Returns how many of *size* bytes can be written.
@@ -300,10 +346,7 @@ module QUIC
       deadline = nil
       timed_out = false
       loop do
-        @stop_code.try { |code| raise StopSending.new(code) }
-        raise IO::Error.new("Closed stream") if @closed || @write_state.ending?
-        check_connection
-        raise IO::Error.new("Stream was reset") if @write_state.given_up?
+        check_write_state
         room = room_for(size)
         return room if room > 0
         raise IO::TimeoutError.new("Write timed out") if timed_out
@@ -311,6 +354,13 @@ module QUIC
         # Writers are not woken for small amounts of room, so look again.
         timed_out = !@session.wait(@writers, deadline)
       end
+    end
+
+    private def check_write_state : Nil
+      @stop_code.try { |code| raise StopSending.new(code) }
+      raise IO::Error.new("Closed stream") if @closed || @write_state.ending?
+      check_connection
+      raise IO::Error.new("Stream was reset") if @write_state.given_up?
     end
 
     # Returns how many of *size* bytes there is room for, and reserves memory for them.
@@ -339,9 +389,15 @@ module QUIC
     end
 
     # How many bytes `#write` has taken so far. If it raises, for example after
-    # `#write_timeout`, this tells how much of the data was written nevertheless.
+    # `#write_timeout`, this tells how much of the data was written nevertheless. After the
+    # stream was reset, by either side, only what was sent counts.
     def bytes_written : Int64
       @session.synchronize { @written }
+    end
+
+    # How many bytes the application has read so far, or given up reading.
+    def bytes_read : Int64
+      @session.synchronize { @taken }
     end
 
     private def check_connection : Nil
@@ -436,9 +492,7 @@ module QUIC
         @reliable_size = reliable_size.to_i64 if @session.can_reset_reliably?
         @write_state = WriteState::Resetting
         # What was sent already is before that.
-        @outgoing.truncate(Math.max(@reliable_size - (@written - @outgoing.bytesize), 0_i64))
-        give_back_memory
-        @writers.wake
+        discard_outgoing(keep: Math.max(@reliable_size - (@written - @outgoing.bytesize), 0_i64))
         @outgoing.empty? ? complete_reset : @session.schedule(self)
       end
       @session.wake
@@ -446,7 +500,7 @@ module QUIC
 
     # Resets the stream after everything was sent that the peer shall have.
     private def complete_reset : Nil
-      discard_outgoing
+      forget_writing
       return unless @attached
       @session.connection?.try(&.shutdown_stream_write(@id, @own_reset_code, reliable_size: @reliable_size))
     end
@@ -485,6 +539,7 @@ module QUIC
     private def drop_incoming : Nil
       size = @incoming.bytesize
       @incoming.clear
+      take(size)
       @session.taken(size)
     end
 
@@ -502,15 +557,23 @@ module QUIC
       return false if !@counted || !@accepted || @held || @attached || !@read_state.done?
       @counted = false
       @session.allow_stream(kind)
+      @meter.try(&.released)
       true
     end
 
-    private def discard_outgoing : Nil
-      @write_state = WriteState::Reset
-      @outgoing.clear
+    # Forgets what was not sent, except for the first *keep* bytes.
+    private def discard_outgoing(*, keep : Int64 = 0_i64) : Nil
+      written, unsent = @written, @outgoing.bytesize
+      @outgoing.truncate(keep)
+      @written -= unsent - @outgoing.bytesize
       give_back_memory
-      @session.unschedule(self)
       @writers.wake
+      @meter.try(&.discarded(written, @written))
+    end
+
+    private def forget_writing : Nil
+      @write_state = WriteState::Reset
+      @session.unschedule(self)
     end
 
     def inspect(io : IO) : Nil
@@ -540,7 +603,12 @@ module QUIC
     # Returns whether the data is kept.
     def receive(data : Bytes, fin : Bool, early : Bool) : Bool
       @early_data ||= early
-      return false unless @read_state.open?
+      @arrived += data.size
+      unless @read_state.open?
+        take(data.size)
+        return false
+      end
+      @meter.try(&.received(@arrived, @taken))
       @incoming.push(data)
       @read_state = ReadState::Received if fin
       finish_reading if fin && @incoming.empty?
@@ -549,7 +617,8 @@ module QUIC
     end
 
     # :nodoc:
-    def receive_reset(code : UInt64) : Nil
+    def receive_reset(code : UInt64, final_size : UInt64) : Nil
+      arrive(final_size)
       return unless @read_state.open?
       @reset_code = code
       # The peer may have promised that what arrived so far can be read.
@@ -579,6 +648,7 @@ module QUIC
       @reliable_size = 0_i64
       @stop_code = code
       discard_outgoing
+      forget_writing
       wake_all
     end
 
@@ -679,8 +749,10 @@ module QUIC
     # :nodoc:
     #
     # ngtcp2 forgot the stream, because it is over in both directions, or because
-    # it was early data that the server *rejected*.
-    def detach(*, rejected : Bool = false) : Nil
+    # it was early data that the server *rejected*. The peer has sent *received* bytes, if
+    # that is known.
+    def detach(*, received : UInt64? = nil, rejected : Bool = false) : Nil
+      arrive(received) if received
       @session.unschedule(self)
       @attached = false
       @rejected = rejected
