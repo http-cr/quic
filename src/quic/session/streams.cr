@@ -5,6 +5,7 @@ module QUIC
     @accepted = Deque(Stream).new
     @acceptors = Waiters.new
     @openers = Waiters.new
+    @credit_blocked_streams = Set(Stream).new
 
     # Waits until the peer opens a stream, and returns it. Returns nil when the
     # connection is over, after all streams that the peer had opened were taken.
@@ -193,15 +194,19 @@ module QUIC
     # :nodoc:
     #
     # Called with the session lock held.
+    def track_credit_blocked(stream : Stream, blocked : Bool) : Nil
+      blocked ? @credit_blocked_streams.add(stream) : @credit_blocked_streams.delete(stream)
+    end
+
+    # :nodoc:
+    #
+    # Called with the session lock held.
     def resume_credit_blocked : Bool
-      resumed = false
-      @streams.each_value do |stream|
-        if stream.credit_blocked?
-          stream.credit_blocked = false
-          resumed = true
-        end
-      end
-      resumed
+      return false if @credit_blocked_streams.empty?
+      streams = @credit_blocked_streams.to_a
+      @credit_blocked_streams.clear
+      streams.each(&.credit_blocked=(false))
+      true
     end
   end
 end

@@ -10,6 +10,17 @@ class QUIC::UDPSocket
   end
 end
 
+private class DiscardedMeter
+  include QUIC::Stream::Meter
+
+  def initialize(@calls : Channel({Int64, Int64}))
+  end
+
+  def discarded(from : Int64, to : Int64) : Nil
+    @calls.send({from, to})
+  end
+end
+
 describe "QUIC review regressions" do
   it "bounds concurrent handlers in handle_streams against rapid resets" do
     config = QUIC::Config.new
@@ -429,6 +440,52 @@ describe "QUIC review regressions" do
       ensure
         server.close
       end
+    end
+  end
+
+  it "continues sending remaining packets in transmit_batch after an EMSGSIZE packet" do
+    receiver = QUIC::UDPSocket.new(Socket::Family::INET, 65_536)
+    sender = QUIC::UDPSocket.new(Socket::Family::INET, 65_536)
+    begin
+      receiver.bind(Socket::IPAddress.new("127.0.0.1", 0))
+      sender.bind(Socket::IPAddress.new("127.0.0.1", 0))
+      path = Ngtcp2::Path.new(sender.local_address, receiver.local_address)
+      # 65,508 bytes exceeds the IPv4 UDP maximum (65,507) on both macOS and Linux -> EMSGSIZE.
+      oversized = Bytes.new(65_508, 0xff_u8)
+      batch = [
+        {"pkt-a".to_slice, path},
+        {oversized, path},
+        {"pkt-b".to_slice, path},
+        {"pkt-c".to_slice, path},
+      ]
+      err = sender.transmit_batch(batch)
+      err.should eq Errno::EMSGSIZE
+
+      got = [] of String
+      buf = Bytes.new(64)
+      3.times do
+        pkt = receiver.receive?(buf).should_not be_nil
+        got << String.new(buf[0, pkt[0]])
+      end
+      got.should eq %w(pkt-a pkt-b pkt-c)
+    ensure
+      sender.close
+      receiver.close
+    end
+  end
+
+  it "calls Meter#discarded on reset even when no credited bytes were buffered" do
+    discarded_calls = Channel({Int64, Int64}).new(4)
+    meter = DiscardedMeter.new(discarded_calls)
+
+    with_sessions do |client, server|
+      local, remote = stream_pair(client, server)
+      local.meter = meter
+      local.reset(5)
+      from, to = receive(discarded_calls)
+      from.should eq to
+      local.close
+      remote.close
     end
   end
 end

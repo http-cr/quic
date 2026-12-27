@@ -17,14 +17,16 @@ module QUIC
       def received(arrived : Int64, taken : Int64) : Nil
       end
 
-      # The stream was reset, by either side. Of *from* bytes written to it, only *to* were or
-      # will be sent.
+      # The stream was reset, by either side. Of *from* bytes holding send credit,
+      # only *to* were or will be sent (with `from == to` when no credited bytes were
+      # discarded, which still lets the meter wake blocked writers).
       def discarded(from : Int64, to : Int64) : Nil
       end
 
-      # The stream became blocked on its QUIC stream window while bytes in *to...from*
-      # remain unsent in the buffer. Return true if the meter released send credit for
-      # those bytes and expects `#claim` to re-acquire credit before they are sent.
+      # Bytes in *to...from* remain unsent while the stream is blocked on its QUIC
+      # stream window or has earlier uncredited bytes buffered. Return true if the
+      # meter released send credit for those bytes and expects `#claim` to re-acquire
+      # credit before they are sent.
       def release(from : Int64, to : Int64) : Bool
         false
       end

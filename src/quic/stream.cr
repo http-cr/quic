@@ -368,6 +368,7 @@ module QUIC
               @session.schedule(self) unless @blocked
             else
               @credited += chosen
+              self.credit_blocked = false if @credit_blocked
               @session.schedule(self) unless @blocked
             end
           end
@@ -616,11 +617,10 @@ module QUIC
       @written -= unsent - @outgoing.bytesize
       give_back_memory
       @writers.wake
-      if @credited > @written
-        @meter.try(&.discarded(@credited, @written))
-        @credited = @written
-        @session.resume_credit_blocked
-      end
+      credited = Math.max(@credited, @written)
+      @credited = Math.min(@credited, @written)
+      @meter.try(&.discarded(credited, @written))
+      @session.resume_credit_blocked if credited > @written
     end
 
     private def release_unsent_credit : Nil
@@ -633,7 +633,14 @@ module QUIC
 
     private def forget_writing : Nil
       @write_state = WriteState::Reset
+      clear_credit_blocked
       @session.unschedule(self)
+    end
+
+    private def clear_credit_blocked : Nil
+      return unless @credit_blocked
+      @credit_blocked = false
+      @session.track_credit_blocked(self, false)
     end
 
     def inspect(io : IO) : Nil
@@ -795,6 +802,7 @@ module QUIC
 
     # :nodoc:
     def credit_blocked=(@credit_blocked : Bool)
+      @session.track_credit_blocked(self, @credit_blocked)
       @session.schedule(self)
     end
 
@@ -838,6 +846,7 @@ module QUIC
     # that is known.
     def detach(*, received : UInt64? = nil, rejected : Bool = false) : Nil
       arrive(received) if received
+      clear_credit_blocked
       @session.unschedule(self)
       @session.clear_controls(@id)
       @attached = false
@@ -855,6 +864,7 @@ module QUIC
     #
     # The connection is over. Data received can still be read.
     def disconnect : Nil
+      clear_credit_blocked
       @attached = false
       @outgoing.clear
       # The session gives back the memory of all streams at once.

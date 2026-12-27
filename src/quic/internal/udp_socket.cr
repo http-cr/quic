@@ -248,30 +248,47 @@ module QUIC
     end
 
     # Sends a batch of datagrams. Uses `sendmmsg` on Linux to amortize syscalls.
+    # A failing packet (such as an oversized PMTUD probe failing with EMSGSIZE)
+    # is skipped so later packets in the batch are still sent; only EBADF stops
+    # the batch early.
     def transmit_batch(packets : Array({Bytes, Ngtcp2::Path})) : Errno
       return Errno::NONE if packets.empty?
       return transmit(packets[0][0], packets[0][1]) if packets.size == 1
       {% if flag?(:linux) %}
         transmit_mmsg(packets)
       {% else %}
+        first_error = Errno::NONE
         packets.each do |data, path|
           error = transmit(data, path)
-          return error unless error.none?
+          unless error.none?
+            return error if error.ebadf?
+            first_error = record_batch_error(first_error, error)
+          end
         end
-        Errno::NONE
+        first_error
       {% end %}
+    end
+
+    private def record_batch_error(current : Errno, error : Errno) : Errno
+      return error if current.none?
+      return error if (current.emsgsize? || current.enobufs?) && !(error.emsgsize? || error.enobufs?)
+      current
     end
 
     {% if flag?(:linux) %}
       private def transmit_mmsg(packets : Array({Bytes, Ngtcp2::Path})) : Errno
+        first_error = Errno::NONE
         index = 0
         while index < packets.size
           chunk = Math.min(packets.size - index, BATCH_LIMIT)
           error = send_mmsg_chunk(packets, index, chunk)
-          return error unless error.none?
+          unless error.none?
+            return error if error.ebadf?
+            first_error = record_batch_error(first_error, error)
+          end
           index += chunk
         end
-        Errno::NONE
+        first_error
       rescue IO::Error
         Errno::EBADF
       end
@@ -306,6 +323,7 @@ module QUIC
           msgs[idx] = LibSocketExt::Mmsghdr.new(msg_hdr: hdr, msg_len: 0_u32)
         end
 
+        first_error = Errno::NONE
         sent = 0
         while sent < count
           n, err = @fd_lock.reference { try_sendmmsg(msgs.to_unsafe + sent, count - sent) }
@@ -313,7 +331,12 @@ module QUIC
             sent += n
             next
           end
-          return err unless err.eagain?
+          unless err.eagain?
+            return err if err.ebadf?
+            first_error = record_batch_error(first_error, err)
+            sent += 1
+            next
+          end
           waits = 0
           @fd_lock.write do
             loop do
@@ -322,14 +345,19 @@ module QUIC
                 sent += n
                 break
               end
-              return err unless err.eagain?
+              unless err.eagain?
+                return err if err.ebadf?
+                first_error = record_batch_error(first_error, err)
+                sent += 1
+                break
+              end
               Crystal::EventLoop.current.wait_writable(self)
               return Errno::EBADF if closed?
               Fiber.yield if (waits += 1) > MAX_VAIN_WAITS
             end
           end
         end
-        Errno::NONE
+        first_error
       end
 
       private def try_sendmmsg(msgs : LibSocketExt::Mmsghdr*, count : Int32) : {Int32, Errno}
