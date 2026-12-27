@@ -145,6 +145,7 @@ describe "QUIC flow control" do
         client.synchronize { client.@in_flight }.should be < 5_000 + 1500
         # It stays in memory although nobody needs it any more.
         stream.reset(1)
+        stream.stop_sending(0)
         client.synchronize { client.@in_flight }.should be >= 5_000
         client.buffered_bytes.should be < 5_000 + 1500
         network.drop = ->(_from_client : Bool, _data : Bytes) { false }

@@ -85,8 +85,14 @@ module QUIC
     end
 
     {% if flag?(:linux) %}
+      private BATCH_MEMORY_LIMIT = 65_536
+
       private def read_batched(receiver : Receiver, max_size : Int32) : Nil
-        buffers = Array.new(BURST) { Bytes.new(max_size) }
+        # Cap total receive buffer memory per Link to 64 KB in a single allocation
+        # so programs with many client links stay lean even with large max_udp_payload_size.
+        batch = Math.min(BURST, Math.max(1, BATCH_MEMORY_LIMIT // max_size))
+        slab = Bytes.new(batch * max_size)
+        buffers = Array.new(batch) { |idx| slab[idx * max_size, max_size] }
         port = @local_address.port
         errors = 0
         until @socket.closed?
