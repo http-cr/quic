@@ -73,13 +73,13 @@ module QUIC
     # The local address. The IP address is unspecified if the server is bound to
     # an unspecified one.
     def local_address : Socket::IPAddress
-      synchronize { @path.local }
+      @path.local
     end
 
     # The address of the peer. It can change at any time, when the peer moves to
     # another network, or a NAT gives it another port.
     def remote_address : Socket::IPAddress
-      synchronize { @path.remote }
+      @path.remote
     end
 
     # The application protocol. Raises `ConnectionError` if the connection failed

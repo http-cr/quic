@@ -15,6 +15,7 @@ module QUIC
     TOKEN_LIFETIME = 1.day
 
     getter batches : BatchPool
+    getter packet_pool : PacketPool
     getter budget : MemoryBudget
     getter router = Router.new
 
@@ -36,6 +37,7 @@ module QUIC
 
     def initialize(@config : Config, @tls : Ngtcp2::ServerTLS, &@handler : Session ->)
       @batches = BatchPool.new(@config.max_udp_payload_size)
+      @packet_pool = PacketPool.new(@config.receive_size)
       @budget = MemoryBudget.new(@config.memory_limit)
       @settings = @config.settings
       @transport_params = @config.transport_params
@@ -77,7 +79,10 @@ module QUIC
     def receive(link : Link, data : Bytes, remote : Socket::IPAddress, local : Socket::IPAddress) : Nil
       return unless ids = Ngtcp2::Packet.decode_version_cid(data, CID_SIZE)
       if session = find(ids.dcid)
-        session.deliver(data.dup, link, remote, local)
+        buf = @packet_pool.take(data.size)
+        slice = buf[0, data.size]
+        slice.copy_from(data)
+        session.deliver(slice, link, remote, local, buffer: buf)
       elsif !ids.long_header?
         reset(link, data, ids, remote, local)
       elsif ids.negotiation_required?
