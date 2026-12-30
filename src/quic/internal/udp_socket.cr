@@ -179,13 +179,17 @@ module QUIC
 
     private def receive_connected?(slice : Bytes, remote_addr : Socket::IPAddress) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
       waits = 0
+      result : {Int32, Socket::IPAddress, Socket::IPAddress?}? = nil
       @fd_lock.read do
         loop do
           size = LibC.recv(fd, slice, slice.size, 0)
-          return {size.to_i32, remote_addr, nil} if size >= 0
+          if size >= 0
+            result = {size.to_i32, remote_addr, nil}
+            break
+          end
           case Errno.value
           when .eagain?
-            return if waits == MAX_VAIN_WAITS
+            break if waits == MAX_VAIN_WAITS
             waits += 1
             Crystal::EventLoop.current.wait_readable(self)
             raise IO::Error.new("Closed stream") if closed?
@@ -195,6 +199,7 @@ module QUIC
           end
         end
       end
+      result
     end
 
     private def receive_pktinfo?(slice : Bytes, local_port : Int32) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
