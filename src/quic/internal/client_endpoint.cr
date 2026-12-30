@@ -7,6 +7,7 @@ module QUIC
     include Receiver
 
     getter batches : BatchPool
+    getter packet_pool : PacketPool
     getter budget : MemoryBudget
     getter session : Session?
 
@@ -16,6 +17,7 @@ module QUIC
 
     def initialize(@client : Client, @batches, @budget, link : Link, @key : String, @config : Config)
       @links = [link]
+      @packet_pool = PacketPool.new(@config.receive_size)
     end
 
     def start(@session : Session) : Nil
@@ -56,7 +58,12 @@ module QUIC
     # `Receiver`
 
     def receive(link : Link, data : Bytes, remote : Socket::IPAddress, local : Socket::IPAddress) : Nil
-      @session.try(&.deliver(data.dup, link, remote, local))
+      if session = @session
+        buf = @packet_pool.take(data.size)
+        slice = buf[0, data.size]
+        slice.copy_from(data)
+        session.deliver(slice, link, remote, local, buffer: buf)
+      end
     end
 
     def receive_error(link : Link, error : IO::Error) : Nil

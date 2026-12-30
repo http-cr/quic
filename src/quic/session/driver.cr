@@ -35,8 +35,11 @@ module QUIC
     # :nodoc:
     #
     # Takes a received packet. Called on the fiber that reads the socket.
-    def deliver(data : Bytes, link : Link, remote : Socket::IPAddress, local : Socket::IPAddress = link.local_address) : Nil
-      @dropped_packets.add(1) unless @inbox.push(Inbox::Packet.new(data, link, remote, local))
+    def deliver(data : Bytes, link : Link, remote : Socket::IPAddress, local : Socket::IPAddress = link.local_address, *, buffer : Bytes? = nil) : Nil
+      unless @inbox.push(Inbox::Packet.new(data, link, remote, local, buffer))
+        @dropped_packets.add(1)
+        @endpoint.packet_pool.try(&.release(buffer)) if buffer
+      end
       wake
     end
 
@@ -63,26 +66,46 @@ module QUIC
 
     # Does everything there is to do, and waits for more.
     private def step : Nil
-      synchronize { attempt { |connection| receive(connection) } }
-      verify_peer if @verifying
-
       timeout = nil
       busy = false
+      terminated = false
+
       @endpoint.batches.use do |batch|
+        verifying = false
         synchronize do
-          attempt { |connection| busy = send(connection, batch) }
-          if @close_reason
-            attempt_close(batch)
+          attempt { |connection| receive(connection) }
+          if @verifying
+            verifying = true
           else
-            timeout = @connection.try { |connection| time_left(connection) }
+            attempt { |connection| busy = send(connection, batch) }
+            if @close_reason
+              attempt_close(batch)
+            else
+              timeout = @connection.try { |connection| time_left(connection) }
+            end
+            terminated = @terminated
           end
         end
+
+        if verifying
+          verify_peer
+          synchronize do
+            attempt { |connection| busy = send(connection, batch) }
+            if @close_reason
+              attempt_close(batch)
+            else
+              timeout = @connection.try { |connection| time_left(connection) }
+            end
+            terminated = @terminated
+          end
+        end
+
         # Before the packets, because they may contain new connection IDs.
         report_events
         @endpoint.transmit(batch)
       end
 
-      return if synchronize { @terminated }
+      return if terminated
       # Other fibers get their turn, no matter how fast packets come and go.
       busy || !@inbox.empty? ? Fiber.yield : @wakeup.wait(timeout)
     end
@@ -177,6 +200,11 @@ module QUIC
         @path_changed = false
       end
     ensure
+      if pool = @endpoint.packet_pool
+        @packets.each do |packet|
+          pool.release(packet.buffer.not_nil!) if packet.buffer
+        end
+      end
       @packets.clear
     end
 

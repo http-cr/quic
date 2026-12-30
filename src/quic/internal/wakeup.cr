@@ -19,17 +19,19 @@ module QUIC
 
     # Waits for `#wake`, or until *timeout* is over.
     def wait(timeout : Time::Span?) : Nil
-      if timeout
-        select
-        when @channel.receive
-        when timeout(timeout)
-          # A wakeup that comes now remains for the next time.
-          return
-        end
-      else
+      # Fast path: if a wakeup is already pending, consume the token directly
+      # without registering/cancelling a `select ... when timeout(...)` timer.
+      if @pending.get || timeout.nil?
         @channel.receive
+        @pending.set(false)
+        return
       end
-      @pending.set(false)
+      select
+      when @channel.receive
+        @pending.set(false)
+      when timeout(timeout)
+        # A wakeup that comes now remains for the next time.
+      end
     end
   end
 end

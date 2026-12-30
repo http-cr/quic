@@ -25,8 +25,21 @@ module QUIC
     # Maximum packets per `sendmmsg` / `recvmmsg` syscall on Linux.
     BATCH_LIMIT        =   64
     BATCH_CONTROL_SIZE = 4096 # BATCH_LIMIT * SocketExt::CONTROL_SIZE
+    ADDR_CACHE_SIZE    =   16
+
+    private struct CachedAddr
+      getter raw : StaticArray(UInt8, 28)
+      getter len : Int32
+      getter addr : Socket::IPAddress
+
+      def initialize(@raw, @len, @addr)
+      end
+    end
 
     @connected = false
+    @remote_address : Socket::IPAddress? = nil
+    @addr_cache = Array(CachedAddr).new(ADDR_CACHE_SIZE)
+    @addr_cache_next = 0
     getter? pktinfo = false
 
     # Adopts a file descriptor of a socket that is set up.
@@ -89,6 +102,7 @@ module QUIC
     def connect(remote : Socket::IPAddress) : Nil
       super(remote)
       @connected = true
+      @remote_address = remote
     end
 
     # Another file descriptor of the same socket, which the event loop does not know
@@ -96,7 +110,37 @@ module QUIC
     def duplicate : UDPSocket
       copy = @fd_lock.reference { LibC.fcntl(fd, F_DUPFD_CLOEXEC, 0) }
       raise Socket::Error.from_errno("Cannot duplicate the socket") if copy == -1
-      UDPSocket.new(copy, @family, @connected, @pktinfo)
+      dup_sock = UDPSocket.new(copy, @family, @connected, @pktinfo)
+      dup_sock.remote_address = @remote_address
+      dup_sock
+    end
+
+    protected def remote_address=(addr : Socket::IPAddress?) : Nil
+      @remote_address = addr
+    end
+
+    private def cached_ip_address(sockaddr : LibC::Sockaddr*, addrlen : LibC::SocklenT) : Socket::IPAddress
+      len = addrlen.to_i32
+      if len > 0 && len <= 28
+        raw_ptr = sockaddr.as(UInt8*)
+        @addr_cache.each do |entry|
+          if entry.len == len && LibC.memcmp(entry.raw.to_unsafe, raw_ptr, len) == 0
+            return entry.addr
+          end
+        end
+        addr = Socket::IPAddress.from(sockaddr, addrlen)
+        raw = uninitialized UInt8[28]
+        raw.to_slice[0, len].copy_from(Slice.new(raw_ptr, len))
+        entry = CachedAddr.new(raw, len, addr)
+        if @addr_cache.size < ADDR_CACHE_SIZE
+          @addr_cache << entry
+        else
+          @addr_cache[@addr_cache_next] = entry
+          @addr_cache_next = (@addr_cache_next + 1) % ADDR_CACHE_SIZE
+        end
+        return addr
+      end
+      Socket::IPAddress.from(sockaddr, addrlen)
     end
 
     # Waits for a packet, and returns its size, origin, and (for wildcard sockets)
@@ -108,6 +152,25 @@ module QUIC
     # an endless loop that keeps the thread from doing anything else.
     def receive?(slice : Bytes, local_port : Int32 = 0) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
       return receive_pktinfo?(slice, local_port) if @pktinfo
+      if @connected && (remote_addr = @remote_address)
+        waits = 0
+        @fd_lock.read do
+          loop do
+            size = LibC.recv(fd, slice, slice.size, 0)
+            return {size.to_i32, remote_addr, nil} if size >= 0
+            case Errno.value
+            when .eagain?
+              return if waits == MAX_VAIN_WAITS
+              waits += 1
+              Crystal::EventLoop.current.wait_readable(self)
+              raise IO::Error.new("Closed stream") if closed?
+            when .eintr?
+            else
+              raise IO::Error.from_errno("recv", target: self)
+            end
+          end
+        end
+      end
       storage = uninitialized LibC::SockaddrStorage
       sockaddr = pointerof(storage).as(LibC::Sockaddr*)
       waits = 0
@@ -115,7 +178,7 @@ module QUIC
         loop do
           addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
           size = LibC.recvfrom(fd, slice, slice.size, 0, sockaddr, pointerof(addrlen))
-          return {size.to_i32, Socket::IPAddress.from(sockaddr, addrlen), nil} if size >= 0
+          return {size.to_i32, cached_ip_address(sockaddr, addrlen), nil} if size >= 0
           case Errno.value
           when .eagain?
             return if waits == MAX_VAIN_WAITS
@@ -150,7 +213,7 @@ module QUIC
             msg.msg_flags = 0
             size = LibSocketExt.recvmsg(fd, pointerof(msg), 0)
             if size >= 0
-              remote = Socket::IPAddress.from(pointerof(storage).as(LibC::Sockaddr*), msg.msg_namelen)
+              remote = cached_ip_address(pointerof(storage).as(LibC::Sockaddr*), msg.msg_namelen)
               local = SocketExt.parse_pktinfo(control.to_unsafe, msg.msg_controllen.to_i32, local_port)
               return {size.to_i32, remote, local}
             end
@@ -219,7 +282,7 @@ module QUIC
         received.times do |idx|
           hdr = msgs[idx].msg_hdr
           size = msgs[idx].msg_len.to_i32
-          remote = Socket::IPAddress.from((addrs.to_unsafe + idx).as(LibC::Sockaddr*), hdr.msg_namelen)
+          remote = cached_ip_address((addrs.to_unsafe + idx).as(LibC::Sockaddr*), hdr.msg_namelen)
           local = @pktinfo ? SocketExt.parse_pktinfo(cmsgs.to_unsafe + idx * SocketExt::CONTROL_SIZE, hdr.msg_controllen.to_i32, local_port) : nil
           yield buffers[idx][0, size], remote, local
         end

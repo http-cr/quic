@@ -4,8 +4,13 @@ module QUIC
   # What a session needs from its surroundings. Everything is called on the fiber
   # that drives the session, without the session being locked.
   module Endpoint
-    # Buffers for packets.
+    # Buffers for outgoing packets.
     abstract def batches : BatchPool
+
+    # Pool for incoming packet buffers (optional for test doubles).
+    def packet_pool : PacketPool?
+      nil
+    end
 
     # Memory for data in streams.
     abstract def budget : MemoryBudget
