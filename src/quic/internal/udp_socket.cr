@@ -153,23 +153,7 @@ module QUIC
     def receive?(slice : Bytes, local_port : Int32 = 0) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
       return receive_pktinfo?(slice, local_port) if @pktinfo
       if @connected && (remote_addr = @remote_address)
-        waits = 0
-        @fd_lock.read do
-          loop do
-            size = LibC.recv(fd, slice, slice.size, 0)
-            return {size.to_i32, remote_addr, nil} if size >= 0
-            case Errno.value
-            when .eagain?
-              return if waits == MAX_VAIN_WAITS
-              waits += 1
-              Crystal::EventLoop.current.wait_readable(self)
-              raise IO::Error.new("Closed stream") if closed?
-            when .eintr?
-            else
-              raise IO::Error.from_errno("recv", target: self)
-            end
-          end
-        end
+        return receive_connected?(slice, remote_addr)
       end
       storage = uninitialized LibC::SockaddrStorage
       sockaddr = pointerof(storage).as(LibC::Sockaddr*)
@@ -188,6 +172,26 @@ module QUIC
           when .eintr?
           else
             raise IO::Error.from_errno("recvfrom", target: self)
+          end
+        end
+      end
+    end
+
+    private def receive_connected?(slice : Bytes, remote_addr : Socket::IPAddress) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
+      waits = 0
+      @fd_lock.read do
+        loop do
+          size = LibC.recv(fd, slice, slice.size, 0)
+          return {size.to_i32, remote_addr, nil} if size >= 0
+          case Errno.value
+          when .eagain?
+            return if waits == MAX_VAIN_WAITS
+            waits += 1
+            Crystal::EventLoop.current.wait_readable(self)
+            raise IO::Error.new("Closed stream") if closed?
+          when .eintr?
+          else
+            raise IO::Error.from_errno("recv", target: self)
           end
         end
       end

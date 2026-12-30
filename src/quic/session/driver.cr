@@ -202,7 +202,9 @@ module QUIC
     ensure
       if pool = @endpoint.packet_pool
         @packets.each do |packet|
-          pool.release(packet.buffer.not_nil!) if packet.buffer
+          if buf = packet.buffer
+            pool.release(buf)
+          end
         end
       end
       @packets.clear
