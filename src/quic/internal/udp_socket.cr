@@ -152,20 +152,30 @@ module QUIC
     # an endless loop that keeps the thread from doing anything else.
     def receive?(slice : Bytes, local_port : Int32 = 0) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
       return receive_pktinfo?(slice, local_port) if @pktinfo
-      if @connected && (remote_addr = @remote_address)
-        return receive_connected?(slice, remote_addr)
+      if @connected
+        if remote_addr = @remote_address
+          return receive_connected?(slice, remote_addr)
+        end
       end
+      receive_unconnected?(slice)
+    end
+
+    private def receive_unconnected?(slice : Bytes) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
       storage = uninitialized LibC::SockaddrStorage
       sockaddr = pointerof(storage).as(LibC::Sockaddr*)
       waits = 0
+      result : {Int32, Socket::IPAddress, Socket::IPAddress?}? = nil
       @fd_lock.read do
         loop do
           addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
           size = LibC.recvfrom(fd, slice, slice.size, 0, sockaddr, pointerof(addrlen))
-          return {size.to_i32, cached_ip_address(sockaddr, addrlen), nil} if size >= 0
+          if size >= 0
+            result = {size.to_i32, cached_ip_address(sockaddr, addrlen), nil.as(Socket::IPAddress?)}
+            break
+          end
           case Errno.value
           when .eagain?
-            return if waits == MAX_VAIN_WAITS
+            break if waits == MAX_VAIN_WAITS
             waits += 1
             Crystal::EventLoop.current.wait_readable(self)
             raise IO::Error.new("Closed stream") if closed?
@@ -175,6 +185,7 @@ module QUIC
           end
         end
       end
+      result
     end
 
     private def receive_connected?(slice : Bytes, remote_addr : Socket::IPAddress) : {Int32, Socket::IPAddress, Socket::IPAddress?}?
@@ -184,7 +195,7 @@ module QUIC
         loop do
           size = LibC.recv(fd, slice, slice.size, 0)
           if size >= 0
-            result = {size.to_i32, remote_addr, nil}
+            result = {size.to_i32, remote_addr, nil.as(Socket::IPAddress?)}
             break
           end
           case Errno.value
