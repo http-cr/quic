@@ -70,4 +70,42 @@ describe QUIC::Link do
     receive(reader).should be_nil
     recorder.errors.get.should eq 0
   end
+
+  # The event loop wakes only those who wait already.
+  it "stops a reader that is about to wait for the first time" do
+    sockets = ["127.0.0.1", "0.0.0.0", "::1", "::"].map do |host|
+      address = Socket::IPAddress.new(host, 0)
+      QUIC::UDPSocket.new(address.family, 65_536).tap(&.bind(address))
+    end
+    sockets << QUIC::UDPSocket.new(Socket::Family::INET, 65_536).tap(&.connect(Socket::IPAddress.new("127.0.0.1", 9)))
+    sockets.each do |socket|
+      socket.interrupt
+      receive(in_fiber { Crystal::EventLoop.current.wait_readable(socket) }).should be_nil
+      2.times do
+        receive(in_fiber { socket.receive?(Bytes.new(100)) }).should be_a IO::Error
+        {% if flag?(:linux) %}
+          receive(in_fiber { socket.receive_batch([Bytes.new(100)], 0) { } }).should be_a IO::Error
+        {% end %}
+      end
+      receive(in_fiber { socket.close }).should be_nil
+      socket.interrupt
+    end
+  end
+
+  it "can be closed at any moment, also while the reader is replaced" do
+    # Nobody is there, so that the system reports errors.
+    unused = UDPSocket.new
+    unused.bind("127.0.0.1", 0)
+    address = unused.local_address
+    unused.close
+    300.times do |idx|
+      link = QUIC::Link.connect(address, 65_536)
+      path = Ngtcp2::Path.new(link.local_address, address)
+      reader = in_fiber { link.read(Recorder.new, 100) }
+      (idx % 4).times { link.transmit("lost".to_slice, path) }
+      Fiber.yield if idx.odd?
+      receive(in_fiber { link.close }).should be_nil
+      receive(reader).should be_nil
+    end
+  end
 end

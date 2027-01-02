@@ -17,6 +17,7 @@ module QUIC
     # For replacing the reader, and closing.
     @mutex = Sync::Mutex.new
     @wildcard : Bool
+    @closed = Atomic(Bool).new(false)
 
     def initialize(@socket : UDPSocket)
       @reader = @socket
@@ -64,7 +65,7 @@ module QUIC
       buffer = Bytes.new(max_size)
       port = @local_address.port
       count = errors = 0
-      until @socket.closed?
+      until closed?
         begin
           if packet = @reader.receive?(buffer, port)
             size, remote, local = packet
@@ -74,7 +75,7 @@ module QUIC
             renew_reader
           end
         rescue error : IO::Error
-          return if @socket.closed?
+          return if closed?
           # Reports about earlier packets, like ECONNREFUSED.
           receiver.receive_error(self, error)
           # Unless they do not stop.
@@ -95,7 +96,7 @@ module QUIC
         buffers = Array.new(batch) { |idx| slab[idx * max_size, max_size] }
         port = @local_address.port
         errors = 0
-        until @socket.closed?
+        until closed?
           begin
             ok = @reader.receive_batch(buffers, port) do |data, remote, local|
               errors = 0
@@ -103,7 +104,7 @@ module QUIC
             end
             renew_reader unless ok
           rescue error : IO::Error
-            return if @socket.closed?
+            return if closed?
             receiver.receive_error(self, error)
             sleep 10.milliseconds if (errors += 1) > MAX_ERRORS
           end
@@ -115,7 +116,7 @@ module QUIC
     # Lets the event loop forget that there was an error.
     private def renew_reader : Nil
       @mutex.synchronize do
-        return if @socket.closed?
+        return if closed?
         previous = @reader
         @reader = @socket.duplicate
         previous.close unless previous.same?(@socket)
@@ -132,8 +133,14 @@ module QUIC
       @socket.transmit_batch(packets)
     end
 
+    def closed? : Bool
+      @closed.get
+    end
+
     def close : Nil
+      @closed.set(true)
       @mutex.synchronize do
+        @reader.interrupt
         @socket.close
         @reader.close
       end

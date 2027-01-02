@@ -41,6 +41,7 @@ module QUIC
     @addr_cache = Array(CachedAddr).new(ADDR_CACHE_SIZE)
     @addr_cache_next = 0
     getter? pktinfo = false
+    @interrupted = Atomic(Bool).new(false)
 
     # Adopts a file descriptor of a socket that is set up.
     protected def initialize(fd : Int32, family : Socket::Family, @connected, @pktinfo = false)
@@ -143,6 +144,40 @@ module QUIC
       Socket::IPAddress.from(sockaddr, addrlen)
     end
 
+    # Makes the kernel report that there is something to read, for good. Whoever is
+    # in, or about to begin, `#receive?` or `#receive_batch` raises `IO::Error`. Call
+    # it before `#close`, unless another file descriptor of the socket stays in use.
+    #
+    # Without this, `#close` may never return: a fiber that finds no packets, and
+    # only then waits for this file descriptor for the first time, is not seen by
+    # the event loop when that wakes all who wait.
+    def interrupt : Nil
+      @interrupted.set(true)
+      @fd_lock.reference do
+        {% unless flag?(:linux) %}
+          # Others than Linux only do this for sockets that are connected.
+          connect_to_itself unless @connected
+        {% end %}
+        LibC.shutdown(fd, LibC::SHUT_RD)
+      end
+    rescue IO::Error
+      # Closed already.
+    end
+
+    {% unless flag?(:linux) %}
+      private def connect_to_itself : Nil
+        address = local_address
+        if address.unspecified?
+          address = Socket::IPAddress.new(address.family.inet6? ? "::1" : "127.0.0.1", address.port)
+        end
+        LibC.connect(fd, address, address.size)
+      end
+    {% end %}
+
+    private def check_interrupted : Nil
+      raise IO::Error.new("Closed stream") if @interrupted.get
+    end
+
     # Waits for a packet, and returns its size, origin, and (for wildcard sockets)
     # the destination local address. Raises `IO::Error` if the socket is closed,
     # and for errors that earlier packets have caused.
@@ -169,6 +204,7 @@ module QUIC
         loop do
           addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
           size = LibC.recvfrom(fd, slice, slice.size, 0, sockaddr, pointerof(addrlen))
+          check_interrupted
           if size >= 0
             result = {size.to_i32, cached_ip_address(sockaddr, addrlen), nil.as(Socket::IPAddress?)}
             break
@@ -194,6 +230,7 @@ module QUIC
       @fd_lock.read do
         loop do
           size = LibC.recv(fd, slice, slice.size, 0)
+          check_interrupted
           if size >= 0
             result = {size.to_i32, remote_addr, nil.as(Socket::IPAddress?)}
             break
@@ -232,6 +269,7 @@ module QUIC
             msg.msg_controllen = typeof(msg.msg_controllen).new(SocketExt::CONTROL_SIZE)
             msg.msg_flags = 0
             size = LibSocketExt.recvmsg(fd, pointerof(msg), 0)
+            check_interrupted
             if size >= 0
               remote = cached_ip_address(pointerof(storage).as(LibC::Sockaddr*), msg.msg_namelen)
               local = SocketExt.parse_pktinfo(control.to_unsafe, msg.msg_controllen.to_i32, local_port)
@@ -285,6 +323,7 @@ module QUIC
               msgs[idx] = LibSocketExt::Mmsghdr.new(msg_hdr: hdr, msg_len: 0_u32)
             end
             n = LibSocketExt.recvmmsg(fd, msgs.to_unsafe, count.to_u32, SocketExt::MSG_DONTWAIT, nil)
+            check_interrupted
             break n if n >= 0
             case Errno.value
             when .eagain?
