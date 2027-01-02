@@ -58,10 +58,10 @@ module QUIC
     # For everything that has no list of its own, because it is rare.
     @changes = Waiters.new
 
+    # :nodoc:
+    #
     # Creates a session that does nothing until `#start`. *create* is called
     # on the fiber that drives the session, unless `#prepare` is called before.
-    #
-    # :nodoc:
     def initialize(@server, @config, @endpoint : Endpoint, @path, @verifier = nil,
                    &@create : Ngtcp2::Callbacks -> Ngtcp2::Connection)
       @inbox = Inbox.new(@config.packet_queue)
