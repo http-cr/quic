@@ -25,8 +25,9 @@ dependencies:
 ```
 
 Requires Crystal 1.22.1 or later, Linux or macOS. `shards install` uses the system's
-OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
-needs a C compiler, CMake, patch and Perl. See the
+OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise. It
+needs `pkg-config` and a C compiler, and for building also curl, CMake, patch, Perl and
+make. See the
 [ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
 
 ## Usage
